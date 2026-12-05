@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConnectionsCount(t *testing.T) {
@@ -299,4 +300,204 @@ func TestNetworkSpeedWithNicFilters(t *testing.T) {
 
 	t.Logf("With excludeNics - TotalUp: %d, TotalDown: %d, UpSpeed: %d/s, DownSpeed: %d/s",
 		totalUp, totalDown, upSpeed, downSpeed)
+}
+
+func TestNetworkSpeedStateTransientZeroAndRebound(t *testing.T) {
+	var state networkSpeedState
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+
+	const (
+		hiUp   = 12_770_000_000
+		hiDown = 228_470_000_000
+	)
+
+	// Baseline sample
+	up, down := state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: hiUp, down: hiDown},
+	}, base)
+	if up != 0 || down != 0 {
+		t.Fatalf("first sample should return 0,0, got up=%d down=%d", up, down)
+	}
+
+	// Normal 2s delta
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: hiUp + 2000, down: hiDown + 10000},
+	}, base.Add(2*time.Second))
+	if up != 1000 || down != 5000 {
+		t.Fatalf("expected normal rate 1000/5000, got up=%d down=%d", up, down)
+	}
+
+	// Transient drop to 0 during Windows sleep/wake driver reload (stays 0 for 2 ticks)
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: 0, down: 0},
+	}, base.Add(4*time.Second))
+	if up != 0 || down != 0 {
+		t.Fatalf("zero drop should return 0,0, got up=%d down=%d", up, down)
+	}
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: 0, down: 0},
+	}, base.Add(6*time.Second))
+	if up != 0 || down != 0 {
+		t.Fatalf("continued zero should return 0,0, got up=%d down=%d", up, down)
+	}
+
+	// Rebound back to kernel counter (~4.7s later): must NOT report 48 GB/s spike
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: hiUp + 5000, down: hiDown + 20000},
+	}, base.Add(10*time.Second))
+	if up != 0 || down != 0 {
+		t.Fatalf("rebound after zero drop must be suppressed, got up=%d down=%d", up, down)
+	}
+
+	// Subsequent normal sample should resume cleanly
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: hiUp + 9000, down: hiDown + 40000},
+	}, base.Add(12*time.Second))
+	if up != 2000 || down != 10000 {
+		t.Fatalf("expected resumed rate 2000/10000, got up=%d down=%d", up, down)
+	}
+}
+
+func TestNetworkSpeedStateNicDisappearAndReappear(t *testing.T) {
+	var state networkSpeedState
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	const hiDown = 228_470_000_000
+
+	// Initial sample with WLAN and eth0
+	state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: 1000, down: hiDown},
+		"eth0": {up: 500, down: 500},
+	}, base)
+
+	// WLAN disappears while eth0 keeps running
+	up, down := state.updateLocked(map[string]nicByteCounters{
+		"eth0": {up: 700, down: 1500},
+	}, base.Add(2*time.Second))
+	if up != 100 || down != 500 {
+		t.Fatalf("eth0 rate should remain unaffected when WLAN disappears, got up=%d down=%d", up, down)
+	}
+
+	// WLAN reappears at 0 while driver initializes
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: 0, down: 0},
+		"eth0": {up: 900, down: 2500},
+	}, base.Add(4*time.Second))
+	if up != 100 || down != 500 {
+		t.Fatalf("WLAN reappearing at 0 should not disturb eth0 rate, got up=%d down=%d", up, down)
+	}
+
+	// WLAN rebounds to 228 GB: must still be suppressed because high-water mark was retained
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: 1200, down: hiDown + 5000},
+		"eth0": {up: 1100, down: 3500},
+	}, base.Add(6*time.Second))
+	if up != 100 || down != 500 {
+		t.Fatalf("WLAN rebound after disappear+zero must be suppressed, got up=%d down=%d", up, down)
+	}
+
+	// Brand-new NIC with huge pre-existing counter must not cause spike
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"WLAN": {up: 1200, down: hiDown + 5000},
+		"eth0": {up: 1300, down: 4500},
+		"wg0":  {up: 50_000_000, down: 500_000_000},
+	}, base.Add(8*time.Second))
+	if up != 100 || down != 500 {
+		t.Fatalf("new NIC baseline must not cause spike, got up=%d down=%d", up, down)
+	}
+}
+
+func TestNetworkSpeedStateGenuineResetExpiresRebound(t *testing.T) {
+	var state networkSpeedState
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+
+	state.updateLocked(map[string]nicByteCounters{
+		"eth0": {up: 100_000, down: 100_000},
+	}, base)
+
+	// Genuine counter reset to 0
+	up, down := state.updateLocked(map[string]nicByteCounters{
+		"eth0": {up: 0, down: 0},
+	}, base.Add(2*time.Second))
+	if up != 0 || down != 0 {
+		t.Fatalf("reset tick should return 0,0, got up=%d down=%d", up, down)
+	}
+
+	// 30 active increasing samples should expire rebound protection
+	tCur := base.Add(2 * time.Second)
+	var cur uint64
+	for i := 0; i < counterReboundActiveSamples; i++ {
+		cur += 2000
+		tCur = tCur.Add(2 * time.Second)
+		up, down = state.updateLocked(map[string]nicByteCounters{
+			"eth0": {up: cur, down: cur},
+		}, tCur)
+		if up != 1000 || down != 1000 {
+			t.Fatalf("step %d: expected 1000/1000, got up=%d down=%d", i, up, down)
+		}
+	}
+
+	// Once naturally crossing 100_000 later, traffic should still be counted normally
+	cur = 98_000
+	tCur = tCur.Add(2 * time.Second)
+	state.updateLocked(map[string]nicByteCounters{
+		"eth0": {up: cur, down: cur},
+	}, tCur)
+	tCur = tCur.Add(2 * time.Second)
+	up, down = state.updateLocked(map[string]nicByteCounters{
+		"eth0": {up: 102_000, down: 102_000},
+	}, tCur)
+	if up != 2000 || down != 2000 {
+		t.Fatalf("after rebound expiry crossing old high-water should count normally, got up=%d down=%d", up, down)
+	}
+}
+
+func TestIsSleepWakeJump(t *testing.T) {
+	now := time.Now()
+	if isSleepWakeJump(now, now.Add(3*time.Second)) {
+		t.Fatal("normal monotonic step must not be classified as sleep/wake")
+	}
+
+	// Simulate wall clock advancing 1 hour while monotonic clock only advances 2 seconds:
+	// Strip monotonic from prev? No, both must carry monotonic readings for skew.
+	// Instead verify helper directly via wall > mono + maxSleepClockSkew is false when
+	// timestamps lack monotonic readings (synthetic time.Date).
+	d := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	if isSleepWakeJump(d, d.Add(time.Hour)) {
+		t.Fatal("timestamps without monotonic clock have zero skew and must not trigger sleep detection")
+	}
+}
+
+func TestNetworkSpeedStateSleepWakePreservesRebound(t *testing.T) {
+	var state networkSpeedState
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	const hiDown = 228_470_000_000
+
+	// Pre-sleep baseline
+	state.updateLockedWithSleep(map[string]nicByteCounters{
+		"WLAN": {up: 10_000, down: hiDown},
+	}, base, false)
+
+	// Wake tick: sleepWake=true AND NIC transiently reports 0
+	up, down := state.updateLockedWithSleep(map[string]nicByteCounters{
+		"WLAN": {up: 0, down: 0},
+	}, base.Add(3*time.Second), true)
+	if up != 0 || down != 0 {
+		t.Fatalf("sleep/wake tick must return 0,0, got up=%d down=%d", up, down)
+	}
+
+	// Next tick (~4.7s later): NIC restores 228 GB counter -> must still be suppressed
+	up, down = state.updateLockedWithSleep(map[string]nicByteCounters{
+		"WLAN": {up: 12_000, down: hiDown + 5000},
+	}, base.Add(8*time.Second), false)
+	if up != 0 || down != 0 {
+		t.Fatalf("rebound immediately after sleep/wake zero must be suppressed, got up=%d down=%d", up, down)
+	}
+
+	// Also verify sleepWake=true with normal counter growth returns 0,0
+	up, down = state.updateLockedWithSleep(map[string]nicByteCounters{
+		"WLAN": {up: 12_000 + 5_000_000, down: hiDown + 5000 + 50_000_000},
+	}, base.Add(11*time.Second), true)
+	if up != 0 || down != 0 {
+		t.Fatalf("sleep/wake tick with accumulated delta must return 0,0, got up=%d down=%d", up, down)
+	}
 }

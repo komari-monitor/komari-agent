@@ -256,75 +256,192 @@ func NetworkSpeed() (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
 }
 
 func getNetworkSpeedFallback(includeNics, excludeNics map[string]struct{}) (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
-	totalUp, totalDown, err = collectNetworkTotals(includeNics, excludeNics)
+	counters, totalUp, totalDown, err := collectNetworkCounters(includeNics, excludeNics)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
 
-	upSpeed, downSpeed = updateNetworkSpeedSample(totalUp, totalDown, time.Now())
+	upSpeed, downSpeed = updateNetworkSpeedSample(counters, time.Now())
 	return totalUp, totalDown, upSpeed, downSpeed, nil
 }
 
-func collectNetworkTotals(includeNics, excludeNics map[string]struct{}) (totalUp, totalDown uint64, err error) {
+type nicByteCounters struct {
+	up   uint64
+	down uint64
+}
+
+func collectNetworkCounters(includeNics, excludeNics map[string]struct{}) (counters map[string]nicByteCounters, totalUp, totalDown uint64, err error) {
 	ioCounters, err := net.IOCounters(true)
 	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get network IO counters: %w", err)
+		return nil, 0, 0, fmt.Errorf("failed to get network IO counters: %w", err)
 	}
 
 	if len(ioCounters) == 0 {
-		return 0, 0, fmt.Errorf("no network interfaces found")
+		return nil, 0, 0, fmt.Errorf("no network interfaces found")
 	}
 
+	counters = make(map[string]nicByteCounters, len(ioCounters))
 	for _, interfaceStats := range ioCounters {
 		if shouldInclude(interfaceStats.Name, includeNics, excludeNics) {
+			entry := counters[interfaceStats.Name]
+			entry.up += interfaceStats.BytesSent
+			entry.down += interfaceStats.BytesRecv
+			counters[interfaceStats.Name] = entry
+
 			totalUp += interfaceStats.BytesSent
 			totalDown += interfaceStats.BytesRecv
 		}
 	}
 
-	return totalUp, totalDown, nil
+	return counters, totalUp, totalDown, nil
+}
+
+const (
+	// maxSleepClockSkew detects system suspend/hibernate where monotonic time
+	// pauses while wall-clock time advances significantly further.
+	maxSleepClockSkew = 15 * time.Second
+	// counterReboundActiveSamples is the number of active increasing samples
+	// required before a counter drop is treated as a permanent reset instead of
+	// a transient zero/dip that may rebound to its pre-drop high-water mark.
+	counterReboundActiveSamples = 30
+	// staleNicCounterRetention bounds memory for disappeared ephemeral NICs.
+	staleNicCounterRetention = 24 * time.Hour
+)
+
+type counterTrackState struct {
+	value          uint64
+	rebound        uint64
+	reboundSamples int
+}
+
+func (s *counterTrackState) advance(current uint64) uint64 {
+	if current < s.value {
+		if s.value > s.rebound {
+			s.rebound = s.value
+		}
+		s.reboundSamples = 0
+		s.value = current
+		return 0
+	}
+
+	if s.rebound > 0 {
+		if current >= s.rebound {
+			s.rebound = 0
+			s.reboundSamples = 0
+			s.value = current
+			return 0
+		}
+		delta := current - s.value
+		s.value = current
+		if delta > 0 {
+			s.reboundSamples++
+			if s.reboundSamples >= counterReboundActiveSamples {
+				s.rebound = 0
+				s.reboundSamples = 0
+			}
+		}
+		return delta
+	}
+
+	delta := current - s.value
+	s.value = current
+	return delta
+}
+
+type nicSpeedTrackState struct {
+	up       counterTrackState
+	down     counterTrackState
+	present  bool
+	lastSeen time.Time
 }
 
 type networkSpeedState struct {
 	sync.Mutex
-	totalUp   uint64
-	totalDown uint64
+	counters  map[string]*nicSpeedTrackState
 	sampledAt time.Time
 }
 
 var networkSpeedSample networkSpeedState
 
-func updateNetworkSpeedSample(totalUp, totalDown uint64, now time.Time) (upSpeed, downSpeed uint64) {
+func isSleepWakeJump(prev, now time.Time) bool {
+	monoElapsed := now.Sub(prev)
+	wallElapsed := now.Round(0).Sub(prev.Round(0))
+	return wallElapsed-monoElapsed > maxSleepClockSkew
+}
+
+func updateNetworkSpeedSample(counters map[string]nicByteCounters, now time.Time) (upSpeed, downSpeed uint64) {
 	networkSpeedSample.Lock()
 	defer networkSpeedSample.Unlock()
+	return networkSpeedSample.updateLocked(counters, now)
+}
 
-	if networkSpeedSample.sampledAt.IsZero() {
-		networkSpeedSample.totalUp = totalUp
-		networkSpeedSample.totalDown = totalDown
-		networkSpeedSample.sampledAt = now
+func (s *networkSpeedState) updateLocked(counters map[string]nicByteCounters, now time.Time) (upSpeed, downSpeed uint64) {
+	return s.updateLockedWithSleep(counters, now, !s.sampledAt.IsZero() && isSleepWakeJump(s.sampledAt, now))
+}
+
+func (s *networkSpeedState) updateLockedWithSleep(counters map[string]nicByteCounters, now time.Time, sleepWake bool) (upSpeed, downSpeed uint64) {
+	if s.counters == nil {
+		s.counters = make(map[string]*nicSpeedTrackState, len(counters))
+	}
+
+	if s.sampledAt.IsZero() {
+		for name, cur := range counters {
+			s.counters[name] = &nicSpeedTrackState{
+				up:       counterTrackState{value: cur.up},
+				down:     counterTrackState{value: cur.down},
+				present:  true,
+				lastSeen: now,
+			}
+		}
+		s.sampledAt = now
 		return 0, 0
 	}
 
-	elapsed := now.Sub(networkSpeedSample.sampledAt).Seconds()
+	elapsed := now.Sub(s.sampledAt).Seconds()
 	if elapsed <= 0 {
 		return 0, 0
 	}
 
-	upDelta := safeCounterDelta(totalUp, networkSpeedSample.totalUp)
-	downDelta := safeCounterDelta(totalDown, networkSpeedSample.totalDown)
+	var upDelta, downDelta uint64
+	for name, cur := range counters {
+		state, exists := s.counters[name]
+		if !exists {
+			s.counters[name] = &nicSpeedTrackState{
+				up:       counterTrackState{value: cur.up},
+				down:     counterTrackState{value: cur.down},
+				present:  true,
+				lastSeen: now,
+			}
+			continue
+		}
 
-	networkSpeedSample.totalUp = totalUp
-	networkSpeedSample.totalDown = totalDown
-	networkSpeedSample.sampledAt = now
+		wasPresent := state.present
+		du := state.up.advance(cur.up)
+		dd := state.down.advance(cur.down)
+		state.present = true
+		state.lastSeen = now
+
+		if wasPresent && !sleepWake {
+			upDelta += du
+			downDelta += dd
+		}
+	}
+
+	for name, state := range s.counters {
+		if _, ok := counters[name]; !ok {
+			state.present = false
+			if !sleepWake && now.Sub(state.lastSeen) > staleNicCounterRetention {
+				delete(s.counters, name)
+			}
+		}
+	}
+
+	s.sampledAt = now
+	if sleepWake {
+		return 0, 0
+	}
 
 	return uint64(float64(upDelta) / elapsed), uint64(float64(downDelta) / elapsed)
-}
-
-func safeCounterDelta(current, previous uint64) uint64 {
-	if current >= previous {
-		return current - previous
-	}
-	return 0
 }
 
 func parseNics(nics string) map[string]struct{} {

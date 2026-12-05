@@ -64,9 +64,60 @@ var (
 	// 内存持久区（与文件内容一致，但仅在启动、保存、停止时与磁盘交互）
 	store NetStatic
 
-	// 上次采集到的累计字节数（用于计算 delta）
-	lastCounters = map[string]struct{ Tx, Rx uint64 }{}
+	// 上次采集到的累计字节数（用于计算 delta，带瞬时归零/回弹保护）
+	lastCounters = map[string]*nicCounterState{}
 )
+
+const counterReboundActiveSamples = 30
+
+type counterTrackState struct {
+	value          uint64
+	rebound        uint64
+	reboundSamples int
+}
+
+func (s *counterTrackState) advance(current uint64) uint64 {
+	if current < s.value {
+		// 处理计数器瞬时归零/回绕/重置：保留跌落前的高水位，防止驱动重载或休眠唤醒后
+		// 恢复原累计值时把整机历史流量重复计入。
+		if s.value > s.rebound {
+			s.rebound = s.value
+		}
+		s.reboundSamples = 0
+		s.value = current
+		return 0
+	}
+
+	if s.rebound > 0 {
+		if current >= s.rebound {
+			// 计数器回弹到跌落前水位或更高：仅计入超出跌落前高水位的真实增量。
+			rebound := s.rebound
+			s.rebound = 0
+			s.reboundSamples = 0
+			s.value = current
+			return current - rebound
+		}
+		delta := current - s.value
+		s.value = current
+		if delta > 0 {
+			s.reboundSamples++
+			if s.reboundSamples >= counterReboundActiveSamples {
+				s.rebound = 0
+				s.reboundSamples = 0
+			}
+		}
+		return delta
+	}
+
+	delta := current - s.value
+	s.value = current
+	return delta
+}
+
+type nicCounterState struct {
+	tx counterTrackState
+	rx counterTrackState
+}
 
 func nowUnix() uint64 { return uint64(time.Now().Unix()) }
 
@@ -190,20 +241,16 @@ func purgeExpiredLocked() {
 	}
 }
 
-func safeDelta(cur, prev uint64) uint64 {
-	if cur >= prev {
-		return cur - prev
-	}
-	// 处理计数器回绕或重置，视为 0 增量
-	return 0
-}
-
 func sampleOnceLocked() {
 	ios, err := gnet.IOCounters(true)
 	if err != nil {
 		return
 	}
-	ts := nowUnix()
+	recordSampleLocked(ios, nowUnix())
+}
+
+func recordSampleLocked(ios []gnet.IOCountersStat, ts uint64) {
+	ensureInitLocked()
 	for _, io := range ios {
 		name := io.Name
 		// 仅监控指定网卡（当配置了 Nics 时）
@@ -213,17 +260,19 @@ func sampleOnceLocked() {
 		curTx := io.BytesSent
 		curRx := io.BytesRecv
 		prev, ok := lastCounters[name]
-		if ok {
-			dtx := safeDelta(curTx, prev.Tx)
-			drx := safeDelta(curRx, prev.Rx)
-			// 首次采样不记录
-			if dtx > 0 || drx > 0 {
-				staticCache[name] = append(staticCache[name], TrafficData{Timestamp: ts, Tx: dtx, Rx: drx})
-			} else {
-				// 即便为 0，也可以记录，但为了降低噪音与占用，这里忽略 0
+		if !ok {
+			// 首次采样仅建立基线，不记录增量
+			lastCounters[name] = &nicCounterState{
+				tx: counterTrackState{value: curTx},
+				rx: counterTrackState{value: curRx},
 			}
+			continue
 		}
-		lastCounters[name] = struct{ Tx, Rx uint64 }{Tx: curTx, Rx: curRx}
+		dtx := prev.tx.advance(curTx)
+		drx := prev.rx.advance(curRx)
+		if dtx > 0 || drx > 0 {
+			staticCache[name] = append(staticCache[name], TrafficData{Timestamp: ts, Tx: dtx, Rx: drx})
+		}
 	}
 }
 
@@ -327,7 +376,7 @@ func Clear() error {
 	ensureInitLocked()
 	store.Interfaces = make(map[string][]TrafficData)
 	staticCache = make(map[string][]TrafficData)
-	lastCounters = map[string]struct{ Tx, Rx uint64 }{}
+	lastCounters = map[string]*nicCounterState{}
 	// 不落盘，等下次保存或停止时写
 	return nil
 }
