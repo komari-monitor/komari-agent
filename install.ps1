@@ -9,7 +9,9 @@ function Log-Step { param([string]$Message) Write-Host "$Message"    -Foreground
 function Log-Config { param([string]$Message) Write-Host "- $Message"    -ForegroundColor White }
 
 # Default parameters
-$InstallDir = Join-Path $Env:ProgramFiles "Komari"
+# Prefer ProgramW6432 so 32-bit PowerShell on 64-bit Windows still defaults to C:\Program Files
+$ProgramFilesDir = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+$InstallDir = Join-Path $ProgramFilesDir "Komari"
 $ServiceName = "komari-agent"
 $GitHubProxy = ""
 $KomariArgs = @()
@@ -67,12 +69,14 @@ if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdent
 # Prepare GitHub proxy display
 if ($GitHubProxy -ne '') { $ProxyDisplay = $GitHubProxy } else { $ProxyDisplay = '(direct)' }
 
-# Detect architecture early for constructing binary name
-switch ($env:PROCESSOR_ARCHITECTURE) {
+# Detect OS architecture early for constructing binary name.
+# Prefer PROCESSOR_ARCHITEW6432 so 32-bit PowerShell on 64-bit Windows selects the native 64-bit binary.
+$procArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+switch ($procArch) {
     'AMD64' { $arch = 'amd64' }
     'ARM64' { $arch = 'arm64' }
     'x86' { $arch = '386' }
-    Default { Log-Error "Unsupported architecture: $env:PROCESSOR_ARCHITECTURE"; exit 1 }
+    Default { Log-Error "Unsupported architecture: $procArch"; exit 1 }
 }
 
 # Ensure installation directory exists for nssm and agent
