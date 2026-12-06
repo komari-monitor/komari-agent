@@ -3,7 +3,19 @@ package server
 import (
 	"testing"
 	"time"
+
+	ping "github.com/prometheus-community/pro-bing"
 )
+
+func TestICMPPingerDefaultTrafficClass(t *testing.T) {
+	pinger, err := ping.NewPinger("::1")
+	if err != nil {
+		t.Fatalf("NewPinger(::1) error: %v", err)
+	}
+	if tc := pinger.TrafficClass(); tc != 0 {
+		t.Fatalf("default IPv6 ICMP TrafficClass = %d, want 0 (CS0)", tc)
+	}
+}
 
 var testTargets = []struct {
 	target string
