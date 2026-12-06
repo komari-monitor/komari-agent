@@ -2,10 +2,34 @@ package monitoring
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/shirou/gopsutil/v4/disk"
 )
+
+// apfsContainerRe 匹配 macOS APFS 卷的设备节点，取出所属容器，
+// 例如 /dev/disk3s3 -> /dev/disk3，/dev/disk3s1s1（系统卷快照）-> /dev/disk3
+var apfsContainerRe = regexp.MustCompile(`^(/dev/disk\d+)s\d+`)
+
+// diskDeviceKey 返回分区去重用的设备标识
+func diskDeviceKey(part disk.PartitionStat) string {
+	deviceID := part.Device
+	switch strings.ToLower(part.Fstype) {
+	case "zfs":
+		// ZFS去重: 基于 pool 名称 (例如 pool/dataset -> pool)
+		if idx := strings.Index(deviceID, "/"); idx != -1 {
+			deviceID = deviceID[:idx]
+		}
+	case "apfs":
+		// APFS去重: 同一容器内的每个卷都报告整个容器的容量，按容器只统计一次
+		// (例如 / 与 /Volumes/Recovery 同属 /dev/disk3)
+		if m := apfsContainerRe.FindStringSubmatch(deviceID); m != nil {
+			deviceID = m[1]
+		}
+	}
+	return deviceID
+}
 
 type DiskInfo struct {
 	Total uint64 `json:"total"`
@@ -46,13 +70,7 @@ func Disk() DiskInfo {
 						continue
 					}
 
-					deviceID := part.Device
-					// ZFS去重: 基于 pool 名称 (例如 pool/dataset -> pool)
-					if strings.ToLower(part.Fstype) == "zfs" {
-						if idx := strings.Index(deviceID, "/"); idx != -1 {
-							deviceID = deviceID[:idx]
-						}
-					}
+					deviceID := diskDeviceKey(part)
 
 					// 如果该设备已存在，且当前挂载点的 Total 更大，则替换（处理 quota 等情况）
 					// 否则保留现有的（通常我们希望统计物理 pool 的总量）
@@ -184,13 +202,7 @@ func DiskList() ([]string, error) {
 		deviceMap := make(map[string]disk.PartitionStat)
 		for _, part := range usage {
 			if isPhysicalDisk(part) {
-				deviceID := part.Device
-				// ZFS去重: 基于 pool 名称
-				if strings.ToLower(part.Fstype) == "zfs" {
-					if idx := strings.Index(deviceID, "/"); idx != -1 {
-						deviceID = deviceID[:idx]
-					}
-				}
+				deviceID := diskDeviceKey(part)
 
 				if existing, ok := deviceMap[deviceID]; ok {
 					// 优先保留路径更短的挂载点 (e.g., /volume1 优于 /volume1/@appdata/...)
