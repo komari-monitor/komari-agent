@@ -86,4 +86,4 @@ export AGENT_TOKEN="your-token"
 ./komari-agent update --version latest
 ```
 
-详见 `cmd/flags/flags.go` 及 `cmd/root.go`
+详见 `cmd/flags/flag.go` 及 `cmd/root.go`
