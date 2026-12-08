@@ -2,11 +2,14 @@ package monitoring
 
 import (
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
 
 	"github.com/shirou/gopsutil/v4/disk"
 )
+
+var diskUsageFunc = disk.Usage
 
 // apfsContainerRe 匹配 macOS APFS 卷的设备节点，取出所属容器，
 // 例如 /dev/disk3s3 -> /dev/disk3，/dev/disk3s1s1（系统卷快照）-> /dev/disk3
@@ -36,58 +39,86 @@ type DiskInfo struct {
 	Used  uint64 `json:"used"`
 }
 
+func parseIncludeMountpoints(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ";")
+	mounts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		mountpoint := strings.TrimSpace(part)
+		if mountpoint != "" {
+			mounts = append(mounts, mountpoint)
+		}
+	}
+	return mounts
+}
+
 func Disk() DiskInfo {
 	diskinfo := DiskInfo{}
+	mountpoints := parseIncludeMountpoints(flags.IncludeMountpoints)
+	hasZfsPools := hasZfsPoolsConfig(flags.ZfsPools)
+
+	// 如果指定了自定义挂载点和/或 ZFS 存储池，直接按指定口径统计
+	if len(mountpoints) > 0 || hasZfsPools {
+		for _, mountpoint := range mountpoints {
+			u, err := diskUsageFunc(mountpoint)
+			if err != nil {
+				continue
+			}
+			diskinfo.Total += u.Total
+			diskinfo.Used += u.Used
+		}
+		if hasZfsPools {
+			zfsInfo, warnMsg, err := zfsPoolDiskUsage(flags.ZfsPools)
+			if err != nil {
+				logZfsWarning(fmt.Sprintf("Failed to query ZFS pools: %v", err))
+			} else {
+				diskinfo.Total += zfsInfo.Total
+				diskinfo.Used += zfsInfo.Used
+				if warnMsg != "" {
+					logZfsWarning(warnMsg)
+				} else {
+					clearZfsWarning()
+				}
+			}
+		}
+		return diskinfo
+	}
+
 	// 获取所有分区，使用 true 避免物理磁盘被 gopsutil 错误排除
 	usage, err := disk.Partitions(true)
 	if err != nil {
 		diskinfo.Total = 0
 		diskinfo.Used = 0
 	} else {
-		// 如果指定了自定义挂载点，只统计指定的挂载点
-		if flags.IncludeMountpoints != "" {
-			includeMounts := strings.Split(flags.IncludeMountpoints, ";")
-			for _, mountpoint := range includeMounts {
-				mountpoint = strings.TrimSpace(mountpoint)
-				if mountpoint != "" {
-					u, err := disk.Usage(mountpoint)
-					if err != nil {
-						continue
-					} else {
-						diskinfo.Total += u.Total
-						diskinfo.Used += u.Used
-					}
+		// 使用默认逻辑，排除临时文件系统和网络驱动器
+		deviceMap := make(map[string]*disk.UsageStat)
+
+		for _, part := range usage {
+			if isPhysicalDisk(part) {
+				u, err := disk.Usage(part.Mountpoint)
+				if err != nil {
+					continue
 				}
-			}
-		} else {
-			// 使用默认逻辑，排除临时文件系统和网络驱动器
-			deviceMap := make(map[string]*disk.UsageStat)
 
-			for _, part := range usage {
-				if isPhysicalDisk(part) {
-					u, err := disk.Usage(part.Mountpoint)
-					if err != nil {
-						continue
-					}
+				deviceID := diskDeviceKey(part)
 
-					deviceID := diskDeviceKey(part)
-
-					// 如果该设备已存在，且当前挂载点的 Total 更大，则替换（处理 quota 等情况）
-					// 否则保留现有的（通常我们希望统计物理 pool 的总量）
-					if existing, ok := deviceMap[deviceID]; ok {
-						if u.Total > existing.Total {
-							deviceMap[deviceID] = u
-						}
-					} else {
+				// 如果该设备已存在，且当前挂载点的 Total 更大，则替换（处理 quota 等情况）
+				// 否则保留现有的（通常我们希望统计物理 pool 的总量）
+				if existing, ok := deviceMap[deviceID]; ok {
+					if u.Total > existing.Total {
 						deviceMap[deviceID] = u
 					}
+				} else {
+					deviceMap[deviceID] = u
 				}
 			}
+		}
 
-			for _, u := range deviceMap {
-				diskinfo.Total += u.Total
-				diskinfo.Used += u.Used
-			}
+		for _, u := range deviceMap {
+			diskinfo.Total += u.Total
+			diskinfo.Used += u.Used
 		}
 	}
 	return diskinfo
@@ -184,12 +215,22 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 
 func DiskList() ([]string, error) {
 	diskList := []string{}
-	if flags.IncludeMountpoints != "" {
-		includeMounts := strings.Split(flags.IncludeMountpoints, ";")
-		for _, mountpoint := range includeMounts {
-			mountpoint = strings.TrimSpace(mountpoint)
-			if mountpoint != "" {
-				diskList = append(diskList, mountpoint)
+	mountpoints := parseIncludeMountpoints(flags.IncludeMountpoints)
+	hasZfsPools := hasZfsPoolsConfig(flags.ZfsPools)
+
+	if len(mountpoints) > 0 || hasZfsPools {
+		diskList = append(diskList, mountpoints...)
+		if hasZfsPools {
+			pools, err := ZfsPoolList()
+			if err != nil {
+				return diskList, err
+			}
+			matched, missing := selectZfsPools(flags.ZfsPools, pools)
+			for _, pool := range matched {
+				diskList = append(diskList, fmt.Sprintf("%s (zfs pool)", pool.Name))
+			}
+			if len(missing) > 0 {
+				log.Printf("WARNING: ZFS pool(s) not found or unavailable: %s", strings.Join(missing, ", "))
 			}
 		}
 	} else {

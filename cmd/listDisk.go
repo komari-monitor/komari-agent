@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"os/exec"
 	"text/tabwriter"
 
 	monitoring "github.com/komari-monitor/komari-agent/monitoring/unit"
@@ -27,6 +29,19 @@ var ListDiskCmd = &cobra.Command{
 			fmt.Fprintf(w, "%s\t%s\n", part.Mountpoint, part.Fstype)
 		}
 		_ = w.Flush()
+		if pools, zfsErr := monitoring.ZfsPoolList(); zfsErr == nil {
+			if len(pools) > 0 {
+				log.Println("All ZFS Pools:")
+				zw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+				fmt.Fprintln(zw, "Pool\tSize\tAlloc\tFree")
+				for _, pool := range pools {
+					fmt.Fprintf(zw, "%s\t%d\t%d\t%d\n", pool.Name, pool.Size, pool.Alloc, pool.Free)
+				}
+				_ = zw.Flush()
+			}
+		} else if !errors.Is(zfsErr, exec.ErrNotFound) {
+			log.Println("Failed to list ZFS pools:", zfsErr)
+		}
 		diskList, err := monitoring.DiskList()
 		if err != nil {
 			log.Println("Failed to get disk list:", err)
