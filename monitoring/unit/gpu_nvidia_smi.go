@@ -1,10 +1,7 @@
 package monitoring
 
-// Modified from https://github.com/influxdata/telegraf/blob/master/plugins/inputs/nvidia_smi/nvidia_smi.go
-// Original License: MIT
-
 import (
-	"encoding/xml"
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -54,7 +51,7 @@ func (smi *NvidiaSMI) Start() error {
 }
 
 func (smi *NvidiaSMI) pollNvidiaSMI() []byte {
-	cmd := exec.Command(smi.BinPath, "-q", "-x")
+	cmd := exec.Command(smi.BinPath, "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil
@@ -62,71 +59,124 @@ func (smi *NvidiaSMI) pollNvidiaSMI() []byte {
 	return output
 }
 
-func (smi *NvidiaSMI) gatherModel() ([]string, error) {
-	var stats nvidiaSMIXMLResult
-	var models []string
+func isNvidiaSMIUnavailable(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed == "" ||
+		strings.EqualFold(trimmed, "N/A") ||
+		strings.EqualFold(trimmed, "[N/A]") ||
+		strings.EqualFold(trimmed, "[Not Supported]")
+}
 
-	if err := xml.Unmarshal(smi.data, &stats); err != nil {
+func splitNvidiaSMICSVLine(line string) (name, memTotal, memUsed, util, temp string, ok bool) {
+	c4 := strings.LastIndexByte(line, ',')
+	if c4 < 0 {
+		return "", "", "", "", "", false
+	}
+	temp = strings.TrimSpace(line[c4+1:])
+	rest := line[:c4]
+
+	c3 := strings.LastIndexByte(rest, ',')
+	if c3 < 0 {
+		return "", "", "", "", "", false
+	}
+	util = strings.TrimSpace(rest[c3+1:])
+	rest = rest[:c3]
+
+	c2 := strings.LastIndexByte(rest, ',')
+	if c2 < 0 {
+		return "", "", "", "", "", false
+	}
+	memUsed = strings.TrimSpace(rest[c2+1:])
+	rest = rest[:c2]
+
+	c1 := strings.LastIndexByte(rest, ',')
+	if c1 < 0 {
+		return "", "", "", "", "", false
+	}
+	memTotal = strings.TrimSpace(rest[c1+1:])
+	name = strings.TrimSpace(rest[:c1])
+	return name, memTotal, memUsed, util, temp, name != ""
+}
+
+func parseNvidiaSMICSV(data []byte) ([]NVIDIAGPUInfo, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, errors.New("empty nvidia-smi output")
+	}
+
+	var infos []NVIDIAGPUInfo
+	raw := string(data)
+	for len(raw) > 0 {
+		var line string
+		if idx := strings.IndexByte(raw, '\n'); idx >= 0 {
+			line = raw[:idx]
+			raw = raw[idx+1:]
+		} else {
+			line = raw
+			raw = ""
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		name, memTotalStr, memUsedStr, utilStr, tempStr, ok := splitNvidiaSMICSVLine(line)
+		if !ok {
+			return nil, fmt.Errorf("invalid nvidia-smi csv output: %q", line)
+		}
+
+		var info NVIDIAGPUInfo
+		info.Name = name
+		if !isNvidiaSMIUnavailable(memTotalStr) {
+			info.MemoryTotal, _ = parseMemoryValue(memTotalStr)
+		}
+		if !isNvidiaSMIUnavailable(memUsedStr) {
+			info.MemoryUsed, _ = parseMemoryValue(memUsedStr)
+		}
+		if !isNvidiaSMIUnavailable(utilStr) {
+			info.Utilization, _ = parsePercentageValue(utilStr)
+		}
+		if !isNvidiaSMIUnavailable(tempStr) {
+			info.Temperature, _ = parseTemperatureValue(tempStr)
+		}
+		infos = append(infos, info)
+	}
+	if len(infos) == 0 {
+		return nil, errors.New("no gpu records found in nvidia-smi output")
+	}
+	return infos, nil
+}
+
+func (smi *NvidiaSMI) gatherModel() ([]string, error) {
+	infos, err := parseNvidiaSMICSV(smi.data)
+	if err != nil {
 		return nil, err
 	}
-
-	for _, gpu := range stats.GPUs {
-		if gpu.ProductName != "" {
-			models = append(models, gpu.ProductName)
+	models := make([]string, 0, len(infos))
+	for _, info := range infos {
+		if info.Name != "" {
+			models = append(models, info.Name)
 		}
 	}
-
 	return models, nil
 }
 
 func (smi *NvidiaSMI) gatherUsage() ([]float64, error) {
-	var stats nvidiaSMIXMLResult
-	var usageList []float64
-
-	if err := xml.Unmarshal(smi.data, &stats); err != nil {
+	infos, err := parseNvidiaSMICSV(smi.data)
+	if err != nil {
 		return nil, err
 	}
-
-	for _, gpu := range stats.GPUs {
-		usage, err := parsePercentageValue(gpu.Utilization.GPUUtil)
-		if err != nil {
-			usage = 0.0 // 默认为0，不中断处理
-		}
-		usageList = append(usageList, usage)
+	usageList := make([]float64, len(infos))
+	for i, info := range infos {
+		usageList[i] = info.Utilization
 	}
-
 	return usageList, nil
 }
 
 func (smi *NvidiaSMI) gatherDetailedInfo() ([]NVIDIAGPUInfo, error) {
-	var stats nvidiaSMIXMLResult
-	var gpuInfos []NVIDIAGPUInfo
-
-	if err := xml.Unmarshal(smi.data, &stats); err != nil {
-		return nil, err
-	}
-
-	for _, gpu := range stats.GPUs {
-		utilization, _ := parsePercentageValue(gpu.Utilization.GPUUtil)
-		memTotal, _ := parseMemoryValue(gpu.FrameBufferMemoryUsage.Total)
-		memUsed, _ := parseMemoryValue(gpu.FrameBufferMemoryUsage.Used)
-		temp, _ := parseTemperatureValue(gpu.Temperature.GPUTemp)
-
-		gpuInfo := NVIDIAGPUInfo{
-			Name:        gpu.ProductName,
-			MemoryTotal: memTotal,
-			MemoryUsed:  memUsed,
-			Utilization: utilization,
-			Temperature: temp,
-		}
-
-		gpuInfos = append(gpuInfos, gpuInfo)
-	}
-
-	return gpuInfos, nil
+	return parseNvidiaSMICSV(smi.data)
 }
 
-// 解析百分比值 (例如 "25 %" -> 25.0)
+// 解析百分比值 (例如 "25 %" 或 "25" -> 25.0)
 func parsePercentageValue(value string) (float64, error) {
 	cleaned := strings.TrimSpace(value)
 	cleaned = strings.TrimSuffix(cleaned, "%")
@@ -144,7 +194,7 @@ func parsePercentageValue(value string) (float64, error) {
 	return result, nil
 }
 
-// 解析内存值 (例如 "1024 MiB" -> 1073741824字节)
+// 解析内存值 (例如 "1024 MiB" 或 "1024" -> 1073741824字节)
 func parseMemoryValue(value string) (uint64, error) {
 	cleaned := strings.TrimSpace(value)
 	cleaned = strings.TrimSuffix(cleaned, "MiB")
@@ -154,13 +204,14 @@ func parseMemoryValue(value string) (uint64, error) {
 		return 0, nil
 	}
 
-	result, err := strconv.ParseUint(cleaned, 10, 64)
-	if err != nil {
-		return 0, err
+	if result, err := strconv.ParseUint(cleaned, 10, 64); err == nil {
+		return result * 1024 * 1024, nil
 	}
-
-	// 转换MiB为字节 (1 MiB = 1024*1024 bytes)
-	return result * 1024 * 1024, nil
+	f, err := strconv.ParseFloat(cleaned, 64)
+	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("invalid NVIDIA GPU memory %q", value)
+	}
+	return uint64(f) * 1024 * 1024, nil
 }
 
 // 解析 nvidia-smi 输出的整数或小数温度。
@@ -179,24 +230,4 @@ func parseTemperatureValue(value string) (float64, error) {
 		return 0, fmt.Errorf("invalid NVIDIA GPU temperature %q", value)
 	}
 	return result, nil
-}
-
-// NVIDIA-SMI XML结构定义
-type nvidiaSMIXMLResult struct {
-	GPUs []nvidiaSMIGPU `xml:"gpu"`
-}
-
-type nvidiaSMIGPU struct {
-	ProductName string `xml:"product_name"`
-	Utilization struct {
-		GPUUtil string `xml:"gpu_util"`
-	} `xml:"utilization"`
-	FrameBufferMemoryUsage struct {
-		Total string `xml:"total"`
-		Used  string `xml:"used"`
-		Free  string `xml:"free"`
-	} `xml:"fb_memory_usage"`
-	Temperature struct {
-		GPUTemp string `xml:"gpu_temp"`
-	} `xml:"temperature"`
 }

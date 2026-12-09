@@ -3,18 +3,76 @@ package monitoring
 import (
 	"fmt"
 	"log"
-	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 )
 
-var diskUsageFunc = disk.Usage
+var (
+	diskUsageFunc      = disk.Usage
+	diskPartitionsFunc = disk.Partitions
+	diskCacheNow       = time.Now
+)
 
-// apfsContainerRe 匹配 macOS APFS 卷的设备节点，取出所属容器，
-// 例如 /dev/disk3s3 -> /dev/disk3，/dev/disk3s1s1（系统卷快照）-> /dev/disk3
-var apfsContainerRe = regexp.MustCompile(`^(/dev/disk\d+)s\d+`)
+const diskPartitionsCacheTTL = 30 * time.Second
+
+var diskPartitionsCache struct {
+	mu         sync.Mutex
+	partitions []disk.PartitionStat
+	fetchedAt  time.Time
+}
+
+func resetDiskPartitionsCache() {
+	diskPartitionsCache.mu.Lock()
+	diskPartitionsCache.partitions = nil
+	diskPartitionsCache.fetchedAt = time.Time{}
+	diskPartitionsCache.mu.Unlock()
+}
+
+func cachedDiskPartitions() ([]disk.PartitionStat, error) {
+	now := diskCacheNow()
+	diskPartitionsCache.mu.Lock()
+	if diskPartitionsCache.partitions != nil && now.Sub(diskPartitionsCache.fetchedAt) < diskPartitionsCacheTTL {
+		cached := diskPartitionsCache.partitions
+		diskPartitionsCache.mu.Unlock()
+		return cached, nil
+	}
+	diskPartitionsCache.mu.Unlock()
+
+	parts, err := diskPartitionsFunc(true)
+	if err != nil {
+		return nil, err
+	}
+
+	diskPartitionsCache.mu.Lock()
+	diskPartitionsCache.partitions = parts
+	diskPartitionsCache.fetchedAt = diskCacheNow()
+	diskPartitionsCache.mu.Unlock()
+	return parts, nil
+}
+
+// apfsContainerDevice 从 macOS APFS 卷设备节点提取所属容器，
+// 例如 /dev/disk3s3 -> /dev/disk3，/dev/disk3s1s1 -> /dev/disk3。
+func apfsContainerDevice(device string) (string, bool) {
+	const prefix = "/dev/disk"
+	if !strings.HasPrefix(device, prefix) {
+		return "", false
+	}
+	i := len(prefix)
+	for i < len(device) && device[i] >= '0' && device[i] <= '9' {
+		i++
+	}
+	if i == len(prefix) || i+1 >= len(device) || device[i] != 's' {
+		return "", false
+	}
+	if device[i+1] < '0' || device[i+1] > '9' {
+		return "", false
+	}
+	return device[:i], true
+}
 
 // diskDeviceKey 返回分区去重用的设备标识
 func diskDeviceKey(part disk.PartitionStat) string {
@@ -28,8 +86,8 @@ func diskDeviceKey(part disk.PartitionStat) string {
 	case "apfs":
 		// APFS去重: 同一容器内的每个卷都报告整个容器的容量，按容器只统计一次
 		// (例如 / 与 /Volumes/Recovery 同属 /dev/disk3)
-		if m := apfsContainerRe.FindStringSubmatch(deviceID); m != nil {
-			deviceID = m[1]
+		if container, ok := apfsContainerDevice(deviceID); ok {
+			deviceID = container
 		}
 	}
 	return deviceID
@@ -91,7 +149,7 @@ func Disk() DiskInfo {
 		}
 	} else {
 		// 获取所有分区，使用 true 避免物理磁盘被 gopsutil 错误排除
-		usage, err := disk.Partitions(true)
+		usage, err := cachedDiskPartitions()
 		if err != nil {
 			diskinfo.Total = 0
 			diskinfo.Used = 0
@@ -101,7 +159,7 @@ func Disk() DiskInfo {
 
 			for _, part := range usage {
 				if isPhysicalDisk(part) {
-					u, err := disk.Usage(part.Mountpoint)
+					u, err := diskUsageFunc(part.Mountpoint)
 					if err != nil {
 						continue
 					}
@@ -140,15 +198,8 @@ func Disk() DiskInfo {
 	return diskinfo
 }
 
-// isPhysicalDisk 判断分区是否为物理磁盘
-func isPhysicalDisk(part disk.PartitionStat) bool {
-	// 对于LXC等基于loop的根文件系统，始终包含根挂载点
-	if part.Mountpoint == "/" {
-		return true
-	}
-	mountpoint := strings.ToLower(part.Mountpoint)
-	// 排除挂载点
-	var mountpointsToExcludePerfix = []string{
+var (
+	mountpointsToExcludePrefix = []string{
 		"/tmp",
 		"/var/tmp",
 		"/dev",
@@ -162,7 +213,75 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 		"/etc/host", // /etc/hosts,/etc/hostname
 		"/nix/store",
 	}
-	for _, mp := range mountpointsToExcludePerfix {
+
+	fstypeToExclude = []string{
+		"tmpfs",
+		"devtmpfs",
+		"udev",
+		"nfs",
+		"cifs",
+		"smb",
+		"vboxsf",
+		"9p",
+		"fuse",
+		"overlay",
+		"proc",
+		"devpts",
+		"sysfs",
+		"cgroup",
+		"mqueue",
+		"hugetlbfs",
+		"debugfs",
+		"binfmt_misc",
+		"securityfs",
+		"nullfs",
+	}
+)
+
+func containsFoldASCII(s, lowerSub string) bool {
+	if len(lowerSub) == 0 {
+		return true
+	}
+	if len(s) < len(lowerSub) {
+		return false
+	}
+	limit := len(s) - len(lowerSub)
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < len(lowerSub); j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerSub[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRemoteOrNetworkOpt(opts []string) bool {
+	for _, opt := range opts {
+		if containsFoldASCII(opt, "remote") || containsFoldASCII(opt, "network") {
+			return true
+		}
+	}
+	return false
+}
+
+// isPhysicalDisk 判断分区是否为物理磁盘
+func isPhysicalDisk(part disk.PartitionStat) bool {
+	// 对于LXC等基于loop的根文件系统，始终包含根挂载点
+	if part.Mountpoint == "/" {
+		return true
+	}
+	mountpoint := strings.ToLower(part.Mountpoint)
+	for _, mp := range mountpointsToExcludePrefix {
 		if mountpoint == mp || strings.HasPrefix(mountpoint, mp) {
 			return false
 		}
@@ -187,28 +306,6 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 		return true
 	}
 
-	var fstypeToExclude = []string{
-		"tmpfs",
-		"devtmpfs",
-		"udev",
-		"nfs",
-		"cifs",
-		"smb",
-		"vboxsf",
-		"9p",
-		"fuse",
-		"overlay",
-		"proc",
-		"devpts",
-		"sysfs",
-		"cgroup",
-		"mqueue",
-		"hugetlbfs",
-		"debugfs",
-		"binfmt_misc",
-		"securityfs",
-		"nullfs",
-	}
 	for _, fs := range fstypeToExclude {
 		if fstype == fs || strings.HasPrefix(fstype, fs) {
 			return false
@@ -216,8 +313,7 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 	}
 	// Windows 网络驱动器通常是映射盘符，但不容易通过fstype判断
 	// 可以通过opts判断，Windows网络驱动通常有相关选项
-	optsStr := strings.ToLower(strings.Join(part.Opts, ","))
-	if strings.Contains(optsStr, "remote") || strings.Contains(optsStr, "network") {
+	if hasRemoteOrNetworkOpt(part.Opts) {
 		return false
 	}
 

@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -538,6 +540,69 @@ func TestDownloadAssetEnforcesAdvertisedSize(t *testing.T) {
 	asset.Size = 3
 	if _, err := downloadAsset(server.Client(), "owner", "repo", asset); err == nil {
 		t.Fatal("downloadAsset() should reject a body larger than the advertised size")
+	}
+}
+
+func TestDownloadAssetToTempFile(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	data := bytes.Repeat([]byte("komari-agent-stream-"), 5000)
+	sum := sha256.Sum256(data)
+	wantDigest := "sha256:" + hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	asset := githubReleaseAsset{
+		Name:               "komari-agent-linux-amd64",
+		Size:               len(data),
+		Digest:             wantDigest,
+		BrowserDownloadURL: srv.URL,
+	}
+	f, path, gotSum, err := downloadAssetToTempFile(srv.Client(), "owner", "repo", asset, dir)
+	if err != nil {
+		t.Fatalf("downloadAssetToTempFile() error = %v", err)
+	}
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(path)
+	}()
+
+	if err := verifyAssetDigestSum(asset, gotSum); err != nil {
+		t.Fatalf("verifyAssetDigestSum() error = %v", err)
+	}
+	gotBytes, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("ReadAll(tmpFile) error = %v", err)
+	}
+	if !bytes.Equal(gotBytes, data) {
+		t.Fatalf("streamed file content mismatch: len=%d want=%d", len(gotBytes), len(data))
+	}
+
+	// Oversized body must fail and leave no leftover temp files.
+	badAsset := asset
+	badAsset.Size = 10
+	if _, _, _, err := downloadAssetToTempFile(srv.Client(), "owner", "repo", badAsset, dir); err == nil {
+		t.Fatal("downloadAssetToTempFile() should fail when stream exceeds advertised size")
+	}
+
+	// Truncated body must fail and leave no leftover temp files.
+	truncAsset := asset
+	truncAsset.Size = len(data) + 10
+	if _, _, _, err := downloadAssetToTempFile(srv.Client(), "owner", "repo", truncAsset, dir); err == nil {
+		t.Fatal("downloadAssetToTempFile() should fail when stream is shorter than advertised size")
+	}
+
+	_ = f.Close()
+	_ = os.Remove(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected temp dir to be clean after errors, found %d entries", len(entries))
 	}
 }
 

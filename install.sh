@@ -545,6 +545,7 @@ if [ "$init_system" = "nixos" ]; then
     echo -e "${CYAN}    WorkingDirectory = \"${target_dir}\";${NC}"
     echo -e "${CYAN}    Restart = \"always\";${NC}"
     echo -e "${CYAN}    User = \"${service_user}\";${NC}"
+    echo -e "${CYAN}    environment = { GODEBUG = \"disablethp=1\"; };${NC}"
     echo -e "${CYAN}  };${NC}"
     echo -e "${CYAN}};${NC}"
     echo ""
@@ -592,6 +593,7 @@ After=network.target
 Type=simple
 ExecStart=${komari_agent_path} ${komari_args}
 WorkingDirectory=${target_dir}
+Environment="GODEBUG=disablethp=1"
 Restart=always
 
 [Install]
@@ -613,6 +615,7 @@ After=network.target
 Type=simple
 ExecStart=${komari_agent_path} ${komari_args}
 WorkingDirectory=${target_dir}
+Environment="GODEBUG=disablethp=1"
 Restart=always
 User=${service_user}
 

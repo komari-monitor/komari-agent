@@ -10,6 +10,8 @@ COPY --chmod=755 komari-agent-${TARGETOS}-${TARGETARCH} /app/komari-agent
 
 RUN touch /.komari-agent-container
 
+ENV GODEBUG=disablethp=1
+
 ENTRYPOINT ["/app/komari-agent"]
 # 运行时请指定参数
 # Please specify parameters at runtime.

@@ -467,9 +467,58 @@ func downloadAsset(client *http.Client, owner, repo string, asset githubReleaseA
 	return data, nil
 }
 
+// downloadAssetToTempFile streams the release asset to a temporary file under
+// dir while computing its SHA-256 hash, avoiding holding the entire binary in RAM.
+func downloadAssetToTempFile(client *http.Client, owner, repo string, asset githubReleaseAsset, dir string) (*os.File, string, [sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	size := int64(asset.Size)
+	if size <= 0 || size > maxReleaseAssetSize {
+		return nil, "", sum, fmt.Errorf("invalid release asset size %d (allowed: 1..%d bytes)", size, maxReleaseAssetSize)
+	}
+
+	src, err := openAssetStream(client, owner, repo, asset)
+	if err != nil {
+		return nil, "", sum, err
+	}
+	defer src.Close()
+
+	tmpFile, err := os.CreateTemp(dir, ".komari-update-*")
+	if err != nil {
+		return nil, "", sum, fmt.Errorf("create temp update file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupOnErr := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	hasher := sha256.New()
+	buf := make([]byte, 32*1024)
+	written, err := io.CopyBuffer(tmpFile, io.TeeReader(io.LimitReader(src, size+1), hasher), buf)
+	if err != nil {
+		cleanupOnErr()
+		return nil, "", sum, err
+	}
+	if written != size {
+		cleanupOnErr()
+		return nil, "", sum, fmt.Errorf("release asset size mismatch: got %d bytes, want %d", written, size)
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		cleanupOnErr()
+		return nil, "", sum, fmt.Errorf("rewind temp update file: %w", err)
+	}
+
+	copy(sum[:], hasher.Sum(nil))
+	return tmpFile, tmpPath, sum, nil
+}
+
 // verifyAssetDigest 用 GitHub Releases API 返回的 digest 校验下载内容。
 // 老资产可能没有 digest，此时只告警并放行；digest 存在但不匹配则拒绝安装。
 func verifyAssetDigest(asset githubReleaseAsset, data []byte) error {
+	return verifyAssetDigestSum(asset, sha256.Sum256(data))
+}
+
+func verifyAssetDigestSum(asset githubReleaseAsset, sum [sha256.Size]byte) error {
 	if asset.Digest == "" {
 		log.Printf("WARNING: release asset %s has no digest; skipping integrity check", asset.Name)
 		return nil
@@ -482,7 +531,6 @@ func verifyAssetDigest(asset githubReleaseAsset, data []byte) error {
 	if err != nil || len(expected) != sha256.Size {
 		return fmt.Errorf("invalid SHA-256 digest %q for %s", asset.Digest, asset.Name)
 	}
-	sum := sha256.Sum256(data)
 	if !bytes.Equal(sum[:], expected) {
 		return fmt.Errorf("checksum mismatch for %s: got sha256:%s, want %s", asset.Name, hex.EncodeToString(sum[:]), want)
 	}
@@ -503,14 +551,19 @@ func installRelease(candidate releaseCandidate) error {
 
 	log.Printf("Will update %s from %s to %s\n", cmdPath, CurrentVersion, candidate.TagName)
 
-	data, err := downloadAsset(getHTTPClient(), owner, repo, candidate.Asset)
+	tmpFile, tmpPath, sum, err := downloadAssetToTempFile(getHTTPClient(), owner, repo, candidate.Asset, filepath.Dir(cmdPath))
 	if err != nil {
 		return fmt.Errorf("failed to download version %s: %w", candidate.TagName, err)
 	}
-	if err := verifyAssetDigest(candidate.Asset, data); err != nil {
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	if err := verifyAssetDigestSum(candidate.Asset, sum); err != nil {
 		return fmt.Errorf("refusing to update to version %s: %w", candidate.TagName, err)
 	}
-	if err := goupdate.Apply(bytes.NewReader(data), goupdate.Options{TargetPath: cmdPath}); err != nil {
+	if err := goupdate.Apply(tmpFile, goupdate.Options{TargetPath: cmdPath}); err != nil {
 		return fmt.Errorf("failed to update to version %s: %w", candidate.TagName, err)
 	}
 

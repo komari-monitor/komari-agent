@@ -2,6 +2,9 @@ package monitoring
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -499,5 +502,45 @@ func TestNetworkSpeedStateSleepWakePreservesRebound(t *testing.T) {
 	}, base.Add(11*time.Second), true)
 	if up != 0 || down != 0 {
 		t.Fatalf("sleep/wake tick with accumulated delta must return 0,0, got up=%d down=%d", up, down)
+	}
+}
+
+func TestCountProcNetFileEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Header-only file
+	headerOnly := filepath.Join(dir, "header_only")
+	if err := os.WriteFile(headerOnly, []byte("sl local_address\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := countProcNetFile(headerOnly); err != nil || n != 0 {
+		t.Fatalf("headerOnly = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// 2. Lines with blank lines, whitespace-only lines, and no trailing newline
+	mixed := filepath.Join(dir, "mixed")
+	if err := os.WriteFile(mixed, []byte("header\n   \n 0: aa\n\t\r\n 1: bb\n 2: cc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := countProcNetFile(mixed); err != nil || n != 3 {
+		t.Fatalf("mixed = (%d, %v), want (3, nil)", n, err)
+	}
+
+	// 3. Multi-chunk file (> 16 KiB across 8 KiB read buffers)
+	large := filepath.Join(dir, "large")
+	var sb strings.Builder
+	sb.WriteString("  sl  local_address rem_address   st tx_queue rx_queue\n")
+	const totalRows = 350
+	for i := 0; i < totalRows; i++ {
+		fmt.Fprintf(&sb, "%4d: 0100007F:64AE 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 %d\n", i, i)
+	}
+	if sb.Len() <= 16*1024 {
+		t.Fatalf("expected >16KB test file, got %d", sb.Len())
+	}
+	if err := os.WriteFile(large, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := countProcNetFile(large); err != nil || n != totalRows {
+		t.Fatalf("large = (%d, %v), want (%d, nil)", n, err, totalRows)
 	}
 }
