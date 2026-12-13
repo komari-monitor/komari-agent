@@ -1,20 +1,19 @@
 # Changelog
 
-## 1.2.99
+## 1.2.100
 
-相比 `1.2.98`：
+相比 `1.2.98`（主控 `2.4.8-fix2` 配套的版本）：
 
-- **Agent、Host 和 Rescue 控制面**支持连接主控的专用后量子入口，使用 TLS 1.3、X25519MLKEM768 密钥交换、ML-DSA-65 链路和节点身份，并验证主控的 ML-DSA-65 签名控制消息。Rescue 迁移时同步请求地址及出站放行地址，并移除旧入口的 Cloudflare Access 凭据。
-- **发布验签**为同一组二进制提供 Ed25519 `*.release.json` 和 ML-DSA-65 `*.release.pq.json` 清单。后量子安装或升级需通过独立渠道获取并固定发布公钥，用 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 指定。安装脚本需要启用 ML-DSA-65 的 OpenSSL 3.5 或更新版，Windows 使用系统安装的 Git for Windows。传统节点可继续使用 Ed25519 清单。
-- **Linux 运维**改进 SELinux 主机的新装路径及受信服务清单诊断。QGA 审计（Dev）增加执行状态查询事件，并兼容尚未接收该事件的旧主控。
+- **后量子控制面**：Agent、Host 和 Rescue 支持使用 TLS 1.3、X25519MLKEM768 和 ML-DSA-65 连接主控。同源模式复用面板 HTTPS，登记时可核对后台授权绑定页的完整 SHA-256 指纹。原地迁移保留 UUID，Linux Host 可协调迁移和重试，Rescue 已安装状态与重新批准分别显示。
+- **发布验签**：同一组二进制提供 Ed25519 `*.release.json` 和 ML-DSA-65 `*.release.pq.json` 清单。后量子安装需使用独立分发的发行公钥和支持 ML-DSA-65 的 OpenSSL 3.5 或更新版本。官方安装器固定发行公钥，并优先选择兼容的签名正式版。Windows 使用 Git for Windows 提供的 OpenSSL。
+- **Linux 插件作业**：安装器可准备 Bubblewrap 和所需的 AppArmor 配置。插件作业提供离线沙箱、经批准的联网沙箱和显式授权的宿主执行，报告节点与任务就绪诊断，支持 IPv4／IPv6 隔离和事件流续接。检查节点实际就绪的能力和权限后再授权插件。
+- **安装与运维**：改进 SELinux 新装路径及受信服务诊断。QGA 审计（Dev）增加执行状态查询事件。Windows 安装器支持带面板 SHA-256 指纹的登记。
 
-### 迁移说明与建议
+先升级主控至 `2.4.10`。在兼容窗口内，从可现场恢复的节点开始，独立核验 Agent CA 和发行签名公钥。以原服务账号重新登记并绑定原 UUID，迁移 Linux Host 信任后重新审批特权与 Rescue。安装及升级验签使用的 ML-DSA-65 发行公钥 ID 为 `komari-release-pq-c6fd79e85473999a`，指纹为 `c6fd79e85473999a535859ff95e1f4325a0e00d03a210cc2b25efdef4a12ca31`。
 
-先升级主控到 `2.4.9`。在主控开启传统兼容窗口后，先选择可现场恢复的节点验证升级。停止 Agent 与已安装的 Rescue，保留凭据和服务状态，在原服务账号下使用 `reauth --pq-endpoint` 和独立分发的 Agent CA 重新登记，审批时绑定原 UUID。Linux Host 需同时执行 `trust --migrate-pq`，特权和 Rescue 需要重新审批。核对遥测、终端、双向文件传输及辅助服务后再扩大范围。详细步骤和回滚见[后量子迁移指南](https://github.com/r11234567/komari/blob/2ef228c26b51b746bc291e0b204b1fee80b8409d/docs/agent-post-quantum.md)。
+[同源登记与迁移](https://github.com/r11234567/komari-agent/pull/164) · [分级沙箱](https://github.com/r11234567/komari-agent/pull/170) · [作业流续接](https://github.com/r11234567/komari-agent/pull/172)
 
-Agent CA 与发布签名公钥各自独立。发布公钥标识为 `komari-release-pq-c6fd79e85473999a`，原始 ML-DSA-65 公钥字节的 SHA-256 为 `c6fd79e85473999a535859ff95e1f4325a0e00d03a210cc2b25efdef4a12ca31`。在节点首次信任时，应通过独立可信渠道核对指纹。
-
-[完整变更：1.2.98 → 1.2.99](https://github.com/r11234567/komari-agent/compare/1.2.98...1.2.99)
+[完整变更：1.2.98 → 1.2.100](https://github.com/r11234567/komari-agent/compare/1.2.98...1.2.100)
 
 For each stable release, add a `## <version>` section with the important changes,
 compatibility notes, and any actions required before upgrading.
