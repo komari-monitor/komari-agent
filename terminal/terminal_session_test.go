@@ -117,6 +117,7 @@ func resetAgentSessions(t *testing.T) {
 			s.mu.Lock()
 			s.removed = true
 			s.stopTimerLocked()
+			s.stopMetaLocked()
 			conn := s.conn
 			s.conn = nil
 			term := s.term

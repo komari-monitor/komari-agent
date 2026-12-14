@@ -25,15 +25,28 @@ const (
 	controlTypeReady     = "ready"
 	controlTypeTerminate = "terminate"
 	controlTypeAbort     = "abort"
+	controlTypeMeta      = "meta"
 )
+
+// TerminalMeta 描述终端会话的进程级遥测与工作目录元信息。
+type TerminalMeta struct {
+	PID              int    `json:"pid,omitempty"`
+	Shell            string `json:"shell,omitempty"`
+	Cmdline          string `json:"cmdline,omitempty"`
+	FgPID            int    `json:"fg_pid,omitempty"`
+	FgProcess        string `json:"fg_process,omitempty"`
+	Cwd              string `json:"cwd,omitempty"`
+	ShellIntegration bool   `json:"shell_integration"`
+}
 
 // controlMessage 是双向控制消息的统一结构：未知字段忽略，未知 type 忽略。
 type controlMessage struct {
-	Type  string `json:"type"`
-	ID    string `json:"id,omitempty"`
-	Cols  int    `json:"cols,omitempty"`
-	Rows  int    `json:"rows,omitempty"`
-	Input string `json:"input,omitempty"`
+	Type  string        `json:"type"`
+	ID    string        `json:"id,omitempty"`
+	Cols  int           `json:"cols,omitempty"`
+	Rows  int           `json:"rows,omitempty"`
+	Input string        `json:"input,omitempty"`
+	Meta  *TerminalMeta `json:"meta,omitempty"`
 }
 
 func notifyTerminate(conn *websocket.Conn) {

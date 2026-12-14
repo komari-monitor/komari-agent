@@ -19,6 +19,7 @@ var (
 	terminalPingInterval  = 30 * time.Second
 	terminalReadWait      = 75 * time.Second
 	terminalWriteWait     = 10 * time.Second
+	terminalMetaInterval  = 1500 * time.Millisecond
 
 	errSessionGone = errors.New("terminal session no longer exists")
 )
@@ -27,6 +28,20 @@ func getTerminalTiming() (retention, pingInterval, readWait, writeWait time.Dura
 	configMu.RLock()
 	defer configMu.RUnlock()
 	return disconnectedRetention, terminalPingInterval, terminalReadWait, terminalWriteWait
+}
+
+func getTerminalMetaInterval() time.Duration {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	if terminalMetaInterval <= 0 {
+		return 1500 * time.Millisecond
+	}
+	return terminalMetaInterval
+}
+
+// StartOptions 控制新建 PTY 会话的启动选项。
+type StartOptions struct {
+	ShellIntegration bool
 }
 
 // Terminal 接口定义平台特定的终端操作
@@ -38,16 +53,23 @@ type Terminal interface {
 	Wait() error
 }
 
+type metaInspector interface {
+	InspectMeta() TerminalMeta
+}
+
 // terminalImpl 封装终端和平台特定逻辑
 type terminalImpl struct {
-	shell      string
-	workingDir string
-	term       Terminal
+	shell            string
+	cmdline          string
+	workingDir       string
+	shellIntegration bool
+	term             Terminal
 }
 
 type terminalSession struct {
-	id   string
-	term Terminal
+	id       string
+	term     Terminal
+	baseMeta TerminalMeta
 
 	mu              sync.Mutex
 	writeMu         sync.Mutex
@@ -57,6 +79,10 @@ type terminalSession struct {
 	timerDeadline   time.Time
 	browserDetached bool
 	removed         bool
+
+	metaStop   chan struct{}
+	metaNotify chan struct{}
+	metaForce  bool
 }
 
 var (
@@ -67,16 +93,22 @@ var (
 // StartTerminal keeps a PTY alive briefly after its WebSocket drops. A new
 // connection with the same request ID reattaches the existing shell.
 func StartTerminal(conn *websocket.Conn, requestID string) bool {
-	return startTerminal(conn, requestID, true)
+	return StartTerminalWithOptions(conn, requestID, StartOptions{ShellIntegration: true})
+}
+
+// StartTerminalWithOptions starts a new PTY session with explicit launch options
+// or reattaches to an existing active session with the same request ID.
+func StartTerminalWithOptions(conn *websocket.Conn, requestID string, opts StartOptions) bool {
+	return startTerminal(conn, requestID, opts, true)
 }
 
 // ReattachTerminal reattaches an existing PTY session without spawning a new
 // shell if the local session already exited or expired.
 func ReattachTerminal(conn *websocket.Conn, requestID string) bool {
-	return startTerminal(conn, requestID, false)
+	return startTerminal(conn, requestID, StartOptions{ShellIntegration: true}, false)
 }
 
-func startTerminal(conn *websocket.Conn, requestID string, allowCreate bool) bool {
+func startTerminal(conn *websocket.Conn, requestID string, opts StartOptions, allowCreate bool) bool {
 	if flags.DisableWebSsh {
 		notifyTerminate(conn)
 		_ = conn.Close()
@@ -88,7 +120,7 @@ func startTerminal(conn *websocket.Conn, requestID string, allowCreate bool) boo
 		return false
 	}
 
-	session, firstConnection, err := acquireSession(requestID, conn, allowCreate)
+	session, firstConnection, err := acquireSession(requestID, conn, opts, allowCreate)
 	if err != nil {
 		notifyTerminate(conn)
 		_ = conn.Close()
@@ -96,6 +128,9 @@ func startTerminal(conn *websocket.Conn, requestID string, allowCreate bool) boo
 	}
 	if firstConnection {
 		go session.readOutput()
+		go session.watchMeta()
+	} else {
+		session.triggerMeta(true)
 	}
 
 	session.handleInput(conn)
@@ -157,7 +192,7 @@ func CloseSession(requestID string) {
 	}
 }
 
-func acquireSession(requestID string, conn *websocket.Conn, allowCreate bool) (*terminalSession, bool, error) {
+func acquireSession(requestID string, conn *websocket.Conn, opts StartOptions, allowCreate bool) (*terminalSession, bool, error) {
 	sessionsMu.Lock()
 	var orphanTerm Terminal
 	session := sessions[requestID]
@@ -169,11 +204,22 @@ func acquireSession(requestID string, conn *websocket.Conn, allowCreate bool) (*
 		}
 		sessionsMu.Unlock()
 
-		impl, err := newTerminalImpl()
+		impl, err := newTerminalImpl(opts)
 		if err != nil {
 			return nil, false, err
 		}
-		session = &terminalSession{id: requestID, term: impl.term}
+		session = &terminalSession{
+			id:   requestID,
+			term: impl.term,
+			baseMeta: TerminalMeta{
+				Shell:            impl.shell,
+				Cmdline:          impl.cmdline,
+				Cwd:              impl.workingDir,
+				ShellIntegration: impl.shellIntegration,
+			},
+			metaStop:   make(chan struct{}),
+			metaNotify: make(chan struct{}, 1),
+		}
 
 		sessionsMu.Lock()
 		if sessions[requestID] != nil {
@@ -285,6 +331,7 @@ func (s *terminalSession) handleInput(conn *websocket.Conn) {
 		switch cmd.Type {
 		case controlTypeReady:
 			s.markBrowserActive()
+			s.triggerMeta(true)
 		case controlTypeResize:
 			s.markBrowserActive()
 			if cmd.Cols > 0 && cmd.Rows > 0 {
@@ -333,6 +380,112 @@ func (s *terminalSession) readOutput() {
 		if err := s.writeMessage(conn, websocket.BinaryMessage, buf[:n]); err != nil {
 			s.detach(conn)
 			continue
+		}
+	}
+}
+
+func (s *terminalSession) ensureMetaChansLocked() (stopCh chan struct{}, notifyCh chan struct{}) {
+	if s.metaStop == nil {
+		s.metaStop = make(chan struct{})
+	}
+	if s.metaNotify == nil {
+		s.metaNotify = make(chan struct{}, 1)
+	}
+	return s.metaStop, s.metaNotify
+}
+
+func (s *terminalSession) stopMetaLocked() {
+	if s.metaStop != nil {
+		select {
+		case <-s.metaStop:
+		default:
+			close(s.metaStop)
+		}
+	}
+}
+
+func (s *terminalSession) triggerMeta(force bool) {
+	s.mu.Lock()
+	if s.removed {
+		s.mu.Unlock()
+		return
+	}
+	_, notifyCh := s.ensureMetaChansLocked()
+	if force {
+		s.metaForce = true
+	}
+	s.mu.Unlock()
+
+	select {
+	case notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *terminalSession) collectMeta() TerminalMeta {
+	if inspector, ok := s.term.(metaInspector); ok {
+		return inspector.InspectMeta()
+	}
+	return s.baseMeta
+}
+
+func (s *terminalSession) sendMetaIfNeeded(force bool, lastSent *TerminalMeta, hasSent *bool) {
+	meta := s.collectMeta()
+
+	s.mu.Lock()
+	if s.removed {
+		s.mu.Unlock()
+		return
+	}
+	conn := s.conn
+	detached := s.browserDetached
+	s.mu.Unlock()
+
+	if conn == nil || detached {
+		return
+	}
+	if *hasSent && !force && meta == *lastSent {
+		return
+	}
+	if err := s.writeJSON(conn, controlMessage{Type: controlTypeMeta, Meta: &meta}); err != nil {
+		return
+	}
+	*lastSent = meta
+	*hasSent = true
+}
+
+func (s *terminalSession) watchMeta() {
+	s.mu.Lock()
+	if s.removed {
+		s.mu.Unlock()
+		return
+	}
+	stopCh, notifyCh := s.ensureMetaChansLocked()
+	s.mu.Unlock()
+
+	var lastSent TerminalMeta
+	hasSent := false
+	s.sendMetaIfNeeded(true, &lastSent, &hasSent)
+
+	ticker := time.NewTicker(getTerminalMetaInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-notifyCh:
+			s.mu.Lock()
+			force := s.metaForce
+			s.metaForce = false
+			s.mu.Unlock()
+			s.sendMetaIfNeeded(force, &lastSent, &hasSent)
+		case <-ticker.C:
+			s.mu.Lock()
+			force := s.metaForce
+			s.metaForce = false
+			s.mu.Unlock()
+			s.sendMetaIfNeeded(force, &lastSent, &hasSent)
 		}
 	}
 }
@@ -439,6 +592,7 @@ func closeSessionWithGen(requestID string, expected *terminalSession, notifyPeer
 	}
 	session.removed = true
 	session.stopTimerLocked()
+	session.stopMetaLocked()
 	conn := session.conn
 	session.conn = nil
 	term := session.term

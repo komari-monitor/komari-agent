@@ -17,7 +17,7 @@ import (
 // newTerminalImpl 创建一个新的终端实例。
 // 它会尝试根据用户配置文件查找默认 shell，如果失败则回退到常见 shell。
 // 优先以交互模式启动 shell，如果不支持则回退到非交互模式。
-func newTerminalImpl() (*terminalImpl, error) {
+func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 	shell := ""
 	// 从 /etc/passwd 获取用户默认 shell
 	userHomeDir, err := os.UserHomeDir() // 获取当前用户的主目录
@@ -66,22 +66,24 @@ func newTerminalImpl() (*terminalImpl, error) {
 		return nil, fmt.Errorf("no supported shell found among %v", defaultShells)
 	}
 
-	cmd := buildMotdShellCommand(shell)
-	cmd.Env = append(os.Environ(), // 继承系统环境变量
-		"TERM=xterm-256color", // 设置终端类型，提高兼容性
-		"LANG=C.UTF-8",        // 设置语言环境为 UTF-8
-		"LC_ALL=C.UTF-8",      // 强制所有本地化变量为 UTF-8
-	)
+	baseEnv := append([]string(nil), os.Environ()...) // 继承系统环境变量
+	baseEnv = upsertEnv(baseEnv, "TERM", "xterm-256color")
+	baseEnv = upsertEnv(baseEnv, "LANG", "C.UTF-8")
+	baseEnv = upsertEnv(baseEnv, "LC_ALL", "C.UTF-8")
+
+	launch := prepareShellIntegration(shell, baseEnv, opts.ShellIntegration)
+	cmd := buildMotdShellCommand(shell, launch.args...)
+	cmd.Env = launch.env
+	cmdline := launch.cmdline
+	shellIntegration := launch.enabled
 
 	tty, err := pty.Start(cmd)
 	if err != nil {
-		// 回退到原始启动逻辑（直接启动 shell，再无参数）
+		// 若注入参数导致启动失败，回退到原始无注入直接启动逻辑
 		cmd = exec.Command(shell)
-		cmd.Env = append(os.Environ(),
-			"TERM=xterm-256color",
-			"LANG=C.UTF-8",
-			"LC_ALL=C.UTF-8",
-		)
+		cmd.Env = baseEnv
+		cmdline = shell
+		shellIntegration = false
 		tty, err = pty.Start(cmd)
 		if err != nil {
 			return nil, fmt.Errorf("failed to start pty with argv0 prelude and plain shell: %v", err)
@@ -92,24 +94,35 @@ func newTerminalImpl() (*terminalImpl, error) {
 	pty.Setsize(tty, &pty.Winsize{Rows: 24, Cols: 80})
 
 	return &terminalImpl{
-		shell: shell,
+		shell:            shell,
+		cmdline:          cmdline,
+		shellIntegration: shellIntegration,
 		term: &unixTerminal{
-			tty: tty,
-			cmd: cmd,
+			tty:              tty,
+			cmd:              cmd,
+			shell:            shell,
+			cmdline:          cmdline,
+			shellIntegration: shellIntegration,
 		},
 	}, nil
 }
 
-const motdShellPrelude = "for f in /etc/update-motd.d/*; do [ -e \"$f\" ] && [ -x \"$f\" ] && \"$f\"; done; [ -r /etc/motd ] && cat /etc/motd; exec \"$1\""
+const motdShellPrelude = "for f in /etc/update-motd.d/*; do [ -e \"$f\" ] && [ -x \"$f\" ] && \"$f\"; done; [ -r /etc/motd ] && cat /etc/motd; exec \"$@\""
 
-func buildMotdShellCommand(shell string) *exec.Cmd {
-	return exec.Command("/bin/sh", "-c", motdShellPrelude, "komari-motd", shell)
+func buildMotdShellCommand(shell string, args ...string) *exec.Cmd {
+	cmdArgs := make([]string, 0, 3+len(args))
+	cmdArgs = append(cmdArgs, "-c", motdShellPrelude, "komari-motd", shell)
+	cmdArgs = append(cmdArgs, args...)
+	return exec.Command("/bin/sh", cmdArgs...)
 }
 
 // unixTerminal 实现了 Unix 系统下的终端接口。
 type unixTerminal struct {
-	tty *os.File  // 伪终端设备文件
-	cmd *exec.Cmd // 启动的 shell 进程命令
+	tty              *os.File  // 伪终端设备文件
+	cmd              *exec.Cmd // 启动的 shell 进程命令
+	shell            string
+	cmdline          string
+	shellIntegration bool
 }
 
 // Close 关闭终端，并尝试优雅地终止 shell 进程及其子进程。
