@@ -15,7 +15,7 @@ var flags = pkg_flags.GlobalConfig
 var (
 	configMu sync.RWMutex
 	// 与 Server 端会话保留窗口对齐，网络恢复后同一会话可重新附着。
-	disconnectedRetention = 5 * time.Minute
+	disconnectedRetention = 30 * time.Minute
 	terminalPingInterval  = 30 * time.Second
 	terminalReadWait      = 75 * time.Second
 	terminalWriteWait     = 10 * time.Second
@@ -42,6 +42,7 @@ func getTerminalMetaInterval() time.Duration {
 // StartOptions 控制新建 PTY 会话的启动选项。
 type StartOptions struct {
 	ShellIntegration bool
+	Retention        time.Duration
 }
 
 // Terminal 接口定义平台特定的终端操作
@@ -67,9 +68,10 @@ type terminalImpl struct {
 }
 
 type terminalSession struct {
-	id       string
-	term     Terminal
-	baseMeta TerminalMeta
+	id        string
+	term      Terminal
+	baseMeta  TerminalMeta
+	retention time.Duration
 
 	mu              sync.Mutex
 	writeMu         sync.Mutex
@@ -209,8 +211,9 @@ func acquireSession(requestID string, conn *websocket.Conn, opts StartOptions, a
 			return nil, false, err
 		}
 		session = &terminalSession{
-			id:   requestID,
-			term: impl.term,
+			id:        requestID,
+			term:      impl.term,
+			retention: opts.Retention,
 			baseMeta: TerminalMeta{
 				Shell:            impl.shell,
 				Cmdline:          impl.cmdline,
@@ -530,8 +533,16 @@ func (s *terminalSession) stopTimerLocked() {
 	}
 }
 
-func (s *terminalSession) markBrowserDetached() {
+func (s *terminalSession) retentionDuration() time.Duration {
+	if s != nil && s.retention > 0 {
+		return s.retention
+	}
 	retention, _, _, _ := getTerminalTiming()
+	return retention
+}
+
+func (s *terminalSession) markBrowserDetached() {
+	retention := s.retentionDuration()
 	s.mu.Lock()
 	if !s.removed {
 		s.browserDetached = true
@@ -552,7 +563,7 @@ func (s *terminalSession) markBrowserActive() {
 // detach 保留 PTY，等待服务端用同一个 request_id 重连回来。
 // 超过保留窗口仍未重连则清理；若已在挂起倒计时中则不重置截止时间。
 func (s *terminalSession) detach(conn *websocket.Conn) {
-	retention, _, _, _ := getTerminalTiming()
+	retention := s.retentionDuration()
 	s.mu.Lock()
 	if s.removed || s.conn != conn {
 		s.mu.Unlock()

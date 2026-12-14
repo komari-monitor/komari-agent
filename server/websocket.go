@@ -400,6 +400,7 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 		var p struct {
 			RequestID        string `json:"request_id"`
 			ShellIntegration *bool  `json:"shell_integration,omitempty"`
+			RetentionSeconds int    `json:"retention_seconds,omitempty"`
 		}
 		if err := v2.BindParams(params, &p); err == nil {
 			// 空 request_id 会绕过 terminalDials 去重且无法定位会话，拒绝以防 DoS。
@@ -411,7 +412,8 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 			if p.ShellIntegration != nil {
 				shellIntegration = *p.ShellIntegration
 			}
-			go establishTerminalConnectionWithOptions(flags.Token, p.RequestID, flags.Endpoint, shellIntegration)
+			retention := parseTerminalRetentionSeconds(p.RetentionSeconds)
+			go establishTerminalConnectionWithRetention(flags.Token, p.RequestID, flags.Endpoint, shellIntegration, retention)
 			return true
 		} else {
 			log.Printf("bad v2 terminal params: %v", err)
@@ -450,12 +452,32 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 
 // connectWebSocket attempts to establish a WebSocket connection and upload basic info
 
+const defaultTerminalRetryWindow = 30 * time.Minute
+
+func parseTerminalRetentionSeconds(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	d := time.Duration(seconds) * time.Second
+	if d < 10*time.Second {
+		return 10 * time.Second
+	}
+	if d > 24*time.Hour {
+		return 24 * time.Hour
+	}
+	return d
+}
+
 // establishTerminalConnection 建立终端连接并使用terminal包处理终端操作
 func establishTerminalConnection(token, id, endpoint string) {
-	establishTerminalConnectionWithOptions(token, id, endpoint, true)
+	establishTerminalConnectionWithRetention(token, id, endpoint, true, 0)
 }
 
 func establishTerminalConnectionWithOptions(token, id, endpoint string, shellIntegration bool) {
+	establishTerminalConnectionWithRetention(token, id, endpoint, shellIntegration, 0)
+}
+
+func establishTerminalConnectionWithRetention(token, id, endpoint string, shellIntegration bool, retention time.Duration) {
 	// 空 request_id 无法定位会话且会绕过拨号去重，直接拒绝。
 	if strings.TrimSpace(id) == "" {
 		return
@@ -484,7 +506,10 @@ func establishTerminalConnectionWithOptions(token, id, endpoint string, shellInt
 	}
 
 	// 会话保留期间持续重试，避免一次临时网络失败让终端请求永久丢失。
-	const retryWindow = 5 * time.Minute
+	retryWindow := defaultTerminalRetryWindow
+	if retention > 0 {
+		retryWindow = retention
+	}
 	deadline := time.Now().Add(retryWindow)
 	established := false
 	for time.Now().Before(deadline) {
@@ -532,6 +557,7 @@ func establishTerminalConnectionWithOptions(token, id, endpoint string, shellInt
 			established = true
 			retry = terminal.StartTerminalWithOptions(conn, id, terminal.StartOptions{
 				ShellIntegration: shellIntegration,
+				Retention:        retention,
 			})
 		}
 		_ = conn.Close()
