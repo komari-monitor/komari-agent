@@ -1,38 +1,157 @@
 #!/bin/sh
 
-# Color definitions for terminal output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-PURPLE='\033[0;35m'
-CYAN='\033[0;36m'
-WHITE='\033[1;37m'
-NC='\033[0m' # No Color
+# Color definitions for terminal output (disabled when stdout is not a terminal)
+if [ -t 1 ]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[0;33m'
+    BLUE='\033[0;34m'
+    PURPLE='\033[0;35m'
+    CYAN='\033[0;36m'
+    WHITE='\033[1;37m'
+    DIM='\033[2m'
+    NC='\033[0m' # No Color
+    COLOR_ENABLED=1
+else
+    RED='' GREEN='' YELLOW='' BLUE='' PURPLE='' CYAN='' WHITE='' DIM='' NC=''
+    COLOR_ENABLED=0
+fi
 
-# Logging functions
+# 详细日志写入临时文件，界面上默认不显示；失败退出时打印日志末尾便于排查。
+INSTALL_LOG=$(mktemp 2>/dev/null) || INSTALL_LOG="/tmp/komari-agent-install.$$.log"
+: > "$INSTALL_LOG"
+
+DL_PID=""
+on_exit() {
+    status=$?
+    if [ -n "$DL_PID" ]; then
+        kill "$DL_PID" 2>/dev/null
+        printf '\n'
+    fi
+    if [ "$status" -ne 0 ] && [ -s "$INSTALL_LOG" ]; then
+        printf '\n%b\n' "  ${DIM}Last log lines (full log: $INSTALL_LOG):${NC}" >&2
+        tail -n 15 "$INSTALL_LOG" | sed 's/^/    /' >&2
+    else
+        rm -f "$INSTALL_LOG"
+    fi
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+# Logging functions: routine messages only go to the log file.
+log_quiet() {
+    printf '%b\n' "$1" | sed 's/\x1b\[[0-9;]*m//g' >> "$INSTALL_LOG"
+}
+
 log_info() {
-    echo -e "${NC} $1"
+    log_quiet "$1"
 }
 
 log_success() {
-    echo -e "${GREEN}${NC} $1"
-}
-
-log_warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
-}
-
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
+    log_quiet "[OK] $1"
 }
 
 log_step() {
-    echo -e "${NC} $1"
+    log_quiet "$1"
 }
 
 log_config() {
-    echo -e "${CYAN}[CONFIG]${NC} $1"
+    log_quiet "[CONFIG] $1"
+}
+
+log_warning() {
+    log_quiet "[WARNING] $1"
+    printf '%b\n' "  ${YELLOW}!${NC} $1"
+}
+
+log_error() {
+    log_quiet "[ERROR] $1"
+    printf '%b\n' "  ${RED}✗ $1${NC}" >&2
+}
+
+# Hint shown to the user (e.g. how to recover from an error).
+log_hint() {
+    log_quiet "$1"
+    printf '%b\n' "    ${DIM}$1${NC}"
+}
+
+# Visible progress line for each installation phase.
+ui_step() {
+    log_quiet "==> $1"
+    printf '%b\n' "  ${CYAN}▸${NC} $1"
+    # 预览模式放慢节奏，方便观察界面。
+    [ "${install_preview:-false}" = true ] && sleep 1
+}
+
+# Run a command with its output captured in the log file.
+quiet() {
+    "$@" >> "$INSTALL_LOG" 2>&1
+}
+
+# ASCII banner, same as the server installer.
+show_banner() {
+    printf '%b' "$CYAN"
+    cat <<'ASCII_ART'
+<-.(`-')            <-. (`-')   (`-')  _    (`-')   _
+ __( OO)      .->      \(OO )_  (OO ).-/ <-.(OO )  (_)
+'-'. ,--.(`-')----. ,--./  ,-.) / ,---.  ,------,) ,-(`-')
+|  .'   /( OO).-.  '|   `.'   | | \ /`.\ |   /`. ' | ( OO)
+|      /)( _) | |  ||  |'.'|  | '-'|_.' ||  |_.' | |  |  )
+|  .   '  \|  |)|  ||  |   |  |(|  .-.  ||  .   .'(|  |_/
+|  |\   \  '  '-'  '|  |   |  | |  | |  ||  |\  \  |  |'->
+    `--' '--'   `-----' `--'   `--' `--' `--'`--' '--' `--'
+ASCII_ART
+    printf '%b' "$NC"
+    show_sponsor
+}
+
+# 赞助商横幅：KFCHOST 字符矩阵中用颜色拼出大字（awk 实现，兼容 POSIX sh）。
+SPONSOR_URL='https://kfchost.com/center/routeflex?aff=AFF113234NWFB'
+show_sponsor() {
+    awk -v color="$COLOR_ENABLED" 'BEGIN {
+        word = "KFCHOST"; cols = 59; pad = 2; rows = 7
+        f["K"] = "##...##|##..##.|##.##..|####...|##.##..|##..##.|##...##"
+        f["F"] = "#######|##.....|##.....|######.|##.....|##.....|##....."
+        f["C"] = ".######|##.....|##.....|##.....|##.....|##.....|.######"
+        f["H"] = "##...##|##...##|##...##|#######|##...##|##...##|##...##"
+        f["O"] = ".#####.|##...##|##...##|##...##|##...##|##...##|.#####."
+        f["S"] = ".######|##.....|##.....|.#####.|.....##|.....##|######."
+        f["T"] = "#######|..###..|..###..|..###..|..###..|..###..|..###.."
+        for (r = 1; r <= rows; r++) {
+            mask = sprintf("%" pad "s", ""); gsub(/ /, "0", mask)
+            for (i = 1; i <= length(word); i++) {
+                split(f[substr(word, i, 1)], g, "|")
+                seg = g[r]
+                gsub(/#/, (i <= 3 ? "1" : "2"), seg)
+                gsub(/\./, "0", seg)
+                mask = mask seg "0"
+            }
+            while (length(mask) < cols) mask = mask "0"
+            line = ""
+            for (c = 1; c <= cols; c++) {
+                ch = substr(word, ((r - 1) * cols + c - 1) % length(word) + 1, 1)
+                if (color == 1) {
+                    m = substr(mask, c, 1)
+                    if (m == "1") esc = "\033[1;93m"
+                    else if (m == "2") esc = "\033[1;97m"
+                    else esc = "\033[0;32m"
+                    line = line esc ch
+                } else {
+                    line = line ch
+                }
+            }
+            printf "%s%s\n", line, (color == 1 ? "\033[0m" : "")
+        }
+    }'
+    if [ "$COLOR_ENABLED" -eq 1 ]; then
+        printf '%b%s%b\n' '\033[1;94m' 'KFCHost 超低价日本 VPS $0.99/月 · 日本 VPS 性价比 No.1' "$NC"
+        printf '%b%s%b\n' '\033[1;96m' '含硬盘和 IP · 2TB 大流量 · 回国线路自由切' "$NC"
+        printf '%b\033[4m%s%b\n' '\033[1;97m' "$SPONSOR_URL" "$NC"
+    else
+        printf '%s\n%s\n%s\n' 'KFCHost 超低价日本 VPS $0.99/月 · 日本 VPS 性价比 No.1' \
+            '含硬盘和 IP · 2TB 大流量 · 回国线路自由切' "$SPONSOR_URL"
+    fi
+    printf '\n'
 }
 
 # $EUID 是 bash 专有变量, ash/dash 下未定义, 补 POSIX 回退
@@ -47,6 +166,7 @@ install_dir_specified=false
 install_no_mirror=false # 关闭自动加速镜像
 service_user="${SUDO_USER:-$(id -un)}"
 user_service=false
+install_preview=false # 预览模式：只展示界面与下载进度，不改动系统
 
 # Detect OS
 os_type=$(uname -s)
@@ -102,6 +222,10 @@ while [ $# -gt 0 ]; do
             install_no_mirror=true
             shift
             ;;
+        --install-preview) # 预览安装界面, 下载到临时文件后删除, 不安装服务
+            install_preview=true
+            shift
+            ;;
         --install*)
             log_warning "Unknown install parameter: $1"
             shift
@@ -127,22 +251,22 @@ if [ "$EUID" -ne 0 ] && [ "$install_dir_specified" = false ]; then
 fi
 
 komari_agent_path="${target_dir}/agent"
+if [ "$install_preview" = true ]; then
+    komari_agent_path=$(mktemp 2>/dev/null) || komari_agent_path="/tmp/komari-agent-preview.$$"
+fi
 
 # User services are the only service type a non-root Linux installation can manage.
-if [ "$EUID" -ne 0 ] && [ "$os_name" = "linux" ]; then
+if [ "$EUID" -ne 0 ] && [ "$os_name" = "linux" ] && [ "$install_preview" = false ]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
         user_service=true
     else
         log_error "A non-root Linux installation requires a running systemd user session"
-        log_info "Log in through systemd or install with elevated privileges."
+        log_hint "Log in through systemd or install with elevated privileges."
         exit 1
     fi
 fi
 
-echo -e "${WHITE}===========================================${NC}"
-echo -e "${WHITE}    Komari Agent Installation Script     ${NC}"
-echo -e "${WHITE}===========================================${NC}"
-echo ""
+show_banner
 log_config "Installation configuration:"
 log_config "  Service name: ${GREEN}$service_name${NC}"
 log_config "  Service user: ${GREEN}$service_user${NC}"
@@ -154,7 +278,6 @@ if [ -n "$install_version" ]; then
 else
     log_config "  Agent version: ${GREEN}Latest${NC}"
 fi
-echo ""
 
 # Function to uninstall the previous installation
 uninstall_previous() {
@@ -164,30 +287,30 @@ uninstall_previous() {
     if [ "$user_service" = true ]; then
         if systemctl --user list-unit-files | grep -q "${service_name}.service"; then
             log_info "Stopping and disabling existing systemd user service..."
-            systemctl --user stop "${service_name}.service" || true
-            systemctl --user disable "${service_name}.service" || true
+            quiet systemctl --user stop "${service_name}.service" || true
+            quiet systemctl --user disable "${service_name}.service" || true
             rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${service_name}.service"
-            systemctl --user daemon-reload
+            quiet systemctl --user daemon-reload
         fi
     elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -q "${service_name}.service"; then
         log_info "Stopping and disabling existing systemd service..."
-        systemctl stop ${service_name}.service
-        systemctl disable ${service_name}.service
+        quiet systemctl stop ${service_name}.service
+        quiet systemctl disable ${service_name}.service
         rm -f "/etc/systemd/system/${service_name}.service"
-        systemctl daemon-reload
+        quiet systemctl daemon-reload
     elif command -v rc-service >/dev/null 2>&1 && [ -f "/etc/init.d/${service_name}" ]; then
         log_info "Stopping and disabling existing OpenRC service..."
-        rc-service ${service_name} stop
-        rc-update del ${service_name} default
+        quiet rc-service ${service_name} stop
+        quiet rc-update del ${service_name} default
         rm -f "/etc/init.d/${service_name}"
     elif command -v uci >/dev/null 2>&1 && [ -f "/etc/init.d/${service_name}" ]; then
         log_info "Stopping and disabling existing procd service..."
-        /etc/init.d/${service_name} stop
-        /etc/init.d/${service_name} disable
+        quiet /etc/init.d/${service_name} stop
+        quiet /etc/init.d/${service_name} disable
         rm -f "/etc/init.d/${service_name}"
     elif command -v initctl >/dev/null 2>&1 && [ -f "/etc/init/${service_name}.conf" ]; then
         log_info "Stopping and removing existing upstart service..."
-        initctl stop ${service_name}
+        quiet initctl stop ${service_name}
         rm -f "/etc/init/${service_name}.conf"
     elif [ "$os_name" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
         # macOS launchd service - check both system and user locations
@@ -196,13 +319,13 @@ uninstall_previous() {
         
         if [ -f "$system_plist" ]; then
             log_info "Stopping and removing existing system launchd service..."
-            launchctl bootout system "$system_plist" 2>/dev/null || true
+            quiet launchctl bootout system "$system_plist" 2>/dev/null || true
             rm -f "$system_plist"
         fi
         
         if [ -f "$user_plist" ]; then
             log_info "Stopping and removing existing user launchd service..."
-            launchctl bootout gui/$(id -u) "$user_plist" 2>/dev/null || true
+            quiet launchctl bootout gui/$(id -u) "$user_plist" 2>/dev/null || true
             rm -f "$user_plist"
         fi
     fi
@@ -215,7 +338,8 @@ uninstall_previous() {
 }
 
 # Uninstall previous installation
-uninstall_previous
+ui_step "Preparing environment"
+[ "$install_preview" = true ] || uninstall_previous
 
 install_dependencies() {
     log_step "Checking and installing dependencies..."
@@ -231,27 +355,27 @@ install_dependencies() {
     if [ -n "$missing_deps" ]; then
         if [ "$EUID" -ne 0 ]; then
             log_error "Missing required dependencies:$missing_deps"
-            log_info "Install them with your system package manager, then run this script again."
+            log_hint "Install them with your system package manager, then run this script again."
             exit 1
         fi
         # Check package manager and install dependencies
         if command -v apt >/dev/null 2>&1; then
             log_info "Using apt to install dependencies..."
-            apt update
-            apt install -y $missing_deps
+            quiet apt update
+            quiet apt install -y $missing_deps
         elif command -v yum >/dev/null 2>&1; then
             log_info "Using yum to install dependencies..."
-            yum install -y $missing_deps
+            quiet yum install -y $missing_deps
         elif command -v apk >/dev/null 2>&1; then
             log_info "Using apk to install dependencies..."
-            apk add $missing_deps
+            quiet apk add $missing_deps
         elif command -v opkg >/dev/null 2>&1; then # OpenWrt / iStoreOS
             log_info "Using opkg to install dependencies (OpenWrt/iStoreOS)..."
-            opkg update
-            opkg install $missing_deps
+            quiet opkg update
+            quiet opkg install $missing_deps
         elif command -v brew >/dev/null 2>&1; then
             log_info "Using Homebrew to install dependencies..."
-            brew install $missing_deps
+            quiet brew install $missing_deps
         else
             log_error "No supported package manager found (apt/yum/apk/opkg/brew)"
             exit 1
@@ -272,7 +396,7 @@ install_dependencies() {
 
  
 # Install dependencies
-install_dependencies
+[ "$install_preview" = true ] || install_dependencies
 
  
 
@@ -333,7 +457,7 @@ resolve_snapshot_version() {
         if ! releases_json=$(curl -fsSL --connect-timeout 15 \
             -H "Accept: application/vnd.github+json" \
             -H "User-Agent: komari-agent-installer" \
-            "$api_url"); then
+            "$api_url" 2>> "$INSTALL_LOG"); then
             releases_json=""
         fi
 
@@ -390,9 +514,11 @@ else
 fi
 
 log_step "Creating installation directory: ${GREEN}$target_dir${NC}"
-mkdir -p "$target_dir"
-if [ "$EUID" -eq 0 ] && [ "$service_user" != "root" ]; then
-    chown "$service_user" "$target_dir"
+if [ "$install_preview" = false ]; then
+    mkdir -p "$target_dir"
+    if [ "$EUID" -eq 0 ] && [ "$service_user" != "root" ]; then
+        chown "$service_user" "$target_dir"
+    fi
 fi
 
 # Download with automatic mirror fallback.
@@ -408,11 +534,80 @@ https://ghproxy.net/${download_url}
 "
 fi
 
+# Format a byte count like docker: 512B / 12.3kB / 45.6MB.
+fmt_bytes() {
+    awk -v b="$1" 'BEGIN {
+        if (b >= 1000000000) printf "%.2fGB", b / 1000000000
+        else if (b >= 1000000) printf "%.2fMB", b / 1000000
+        else if (b >= 1000) printf "%.1fkB", b / 1000
+        else printf "%dB", b
+    }'
+}
+
+# Render one docker-pull style status line: "<id>: <status> [====>   ]  x/y".
+dl_render() {
+    # $1=label $2=status $3=current $4=total $5=color
+    dl_bar=""
+    if [ -n "$4" ] && [ "$4" -gt 0 ] 2>/dev/null; then
+        dl_bar=$(awk -v c="$3" -v t="$4" 'BEGIN {
+            w = 50; n = int(c * w / t); if (n > w) n = w
+            s = "["; for (i = 0; i < w; i++) s = s (i < n - 1 ? "=" : (i == n - 1 ? (n == w ? "=" : ">") : " "))
+            printf "%s]", s
+        }')
+        dl_bar="${dl_bar}  $(fmt_bytes "$3")/$(fmt_bytes "$4")"
+    elif [ -n "$3" ]; then
+        dl_bar="$(fmt_bytes "$3")"
+    fi
+    printf '\r\033[K  %b%s:%b %b%s%b %s' "$WHITE" "$1" "$NC" "$5" "$2" "$NC" "$dl_bar"
+}
+
+# Download $1 to $2, drawing a docker-pull style progress line labelled $3.
+download_with_progress() {
+    dl_url="$1"; dl_out="$2"; dl_label="$3"
+    # 预取文件大小（跟随重定向，取最后一个 Content-Length）。
+    dl_total=$(curl -sIL --connect-timeout 15 "$dl_url" 2>/dev/null |
+        tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }')
+    if [ ! -t 1 ]; then
+        curl -fsSL --connect-timeout 15 -o "$dl_out" "$dl_url" 2>> "$INSTALL_LOG"
+        return $?
+    fi
+    dl_render "$dl_label" "Waiting" "" "" "$DIM"
+    : > "$dl_out"
+    # 预览模式限速到约 800kB/s，让进度条走得慢一些。
+    dl_rate=""
+    [ "${install_preview:-false}" = true ] && dl_rate="--limit-rate 800k"
+    # shellcheck disable=SC2086
+    curl -fsSL $dl_rate --connect-timeout 15 -o "$dl_out" "$dl_url" 2>> "$INSTALL_LOG" &
+    DL_PID=$!
+    while kill -0 "$DL_PID" 2>/dev/null; do
+        dl_cur=$(wc -c < "$dl_out" 2>/dev/null | tr -d ' ')
+        if [ "${dl_cur:-0}" -gt 0 ]; then
+            dl_render "$dl_label" "Downloading" "$dl_cur" "$dl_total" ""
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    wait "$DL_PID"
+    dl_rc=$?
+    DL_PID=""
+    if [ "$dl_rc" -eq 0 ] && [ -s "$dl_out" ]; then
+        dl_render "$dl_label" "Download complete" "" "" "$GREEN"
+        printf '\n'
+    else
+        dl_render "$dl_label" "Download failed" "" "" "$RED"
+        printf '\n'
+        [ "$dl_rc" -eq 0 ] && dl_rc=1
+    fi
+    return "$dl_rc"
+}
+
 dl_ok=""
+dl_attempt=0
+ui_step "Pulling ${file_name} (${version_to_install})"
 for u in $download_urls; do
-    log_step "Downloading $file_name ..."
-    log_info "URL: ${CYAN}$u${NC}"
-    if curl -fL --connect-timeout 15 -o "$komari_agent_path" "$u" && [ -s "$komari_agent_path" ]; then
+    dl_attempt=$((dl_attempt + 1))
+    dl_host=$(printf '%s' "$u" | sed 's#^[a-z]*://##; s#/.*##')
+    log_info "URL: $u"
+    if download_with_progress "$u" "$komari_agent_path" "$dl_host"; then
         dl_ok=1
         break
     fi
@@ -421,7 +616,7 @@ done
 
 if [ -z "$dl_ok" ]; then
     log_error "Download failed from all sources (direct + mirrors)"
-    log_error "Retry later, or specify --install-ghproxy <mirror-prefix> manually"
+    log_hint "Retry later, or specify --install-ghproxy <mirror-prefix> manually"
     exit 1
 fi
 
@@ -433,7 +628,16 @@ fi
 log_success "Komari-agent installed to ${GREEN}$komari_agent_path${NC}"
 
 # Detect init system and configure service
-log_step "Configuring system service..."
+ui_step "Configuring system service"
+
+if [ "$install_preview" = true ]; then
+    rm -f "$komari_agent_path"
+    echo ""
+    printf '%b\n' "  ${GREEN}✓${NC} ${WHITE}Komari Agent installed and running${NC} ${YELLOW}(preview, nothing changed)${NC}"
+    printf '%b\n' "    ${DIM}Service:${NC} ${service_name}   ${DIM}Path:${NC} ${target_dir}/agent"
+    echo ""
+    exit 0
+fi
 
 # Function to detect actual init system
 detect_init_system() {
@@ -533,23 +737,23 @@ log_info "Detected init system: ${GREEN}$init_system${NC}"
 # Handle each init system
 if [ "$init_system" = "nixos" ]; then
     log_warning "NixOS detected. System services must be configured declaratively."
-    log_info "Please add the following to your NixOS configuration:"
+    log_hint "Please add the following to your NixOS configuration:"
     echo ""
-    echo -e "${CYAN}systemd.services.${service_name} = {${NC}"
-    echo -e "${CYAN}  description = \"Komari Agent Service\";${NC}"
-    echo -e "${CYAN}  after = [ \"network.target\" ];${NC}"
-    echo -e "${CYAN}  wantedBy = [ \"multi-user.target\" ];${NC}"
-    echo -e "${CYAN}  serviceConfig = {${NC}"
-    echo -e "${CYAN}    Type = \"simple\";${NC}"
-    echo -e "${CYAN}    ExecStart = \"${komari_agent_path} ${komari_args}\";${NC}"
-    echo -e "${CYAN}    WorkingDirectory = \"${target_dir}\";${NC}"
-    echo -e "${CYAN}    Restart = \"always\";${NC}"
-    echo -e "${CYAN}    User = \"${service_user}\";${NC}"
-    echo -e "${CYAN}    environment = { GODEBUG = \"disablethp=1\"; };${NC}"
-    echo -e "${CYAN}  };${NC}"
-    echo -e "${CYAN}};${NC}"
+    printf '%b\n' "${CYAN}systemd.services.${service_name} = {${NC}"
+    printf '%b\n' "${CYAN}  description = \"Komari Agent Service\";${NC}"
+    printf '%b\n' "${CYAN}  after = [ \"network.target\" ];${NC}"
+    printf '%b\n' "${CYAN}  wantedBy = [ \"multi-user.target\" ];${NC}"
+    printf '%b\n' "${CYAN}  serviceConfig = {${NC}"
+    printf '%b\n' "${CYAN}    Type = \"simple\";${NC}"
+    printf '%b\n' "${CYAN}    ExecStart = \"${komari_agent_path} ${komari_args}\";${NC}"
+    printf '%b\n' "${CYAN}    WorkingDirectory = \"${target_dir}\";${NC}"
+    printf '%b\n' "${CYAN}    Restart = \"always\";${NC}"
+    printf '%b\n' "${CYAN}    User = \"${service_user}\";${NC}"
+    printf '%b\n' "${CYAN}    environment = { GODEBUG = \"disablethp=1\"; };${NC}"
+    printf '%b\n' "${CYAN}  };${NC}"
+    printf '%b\n' "${CYAN}};${NC}"
     echo ""
-    log_info "Then run: sudo nixos-rebuild switch"
+    log_hint "Then run: sudo nixos-rebuild switch"
     log_warning "Service not started automatically on NixOS. Please rebuild your configuration."
 elif [ "$init_system" = "openrc" ]; then
     # OpenRC service configuration
@@ -576,8 +780,11 @@ EOF
 
     # Set permissions and enable service
     chmod +x "$service_file"
-    rc-update add ${service_name} default
-    rc-service ${service_name} start
+    quiet rc-update add ${service_name} default
+    if ! quiet rc-service ${service_name} start; then
+        log_error "Failed to start OpenRC service ${service_name}"
+        exit 1
+    fi
     log_success "OpenRC service configured and started"
 elif [ "$init_system" = "systemd-user" ]; then
     log_info "Using systemd user service management"
@@ -599,8 +806,12 @@ Restart=always
 [Install]
 WantedBy=default.target
 EOF
-    systemctl --user daemon-reload
-    systemctl --user enable --now "${service_name}.service"
+    quiet systemctl --user daemon-reload
+    if ! quiet systemctl --user enable --now "${service_name}.service"; then
+        log_error "Failed to start systemd user service ${service_name}"
+        log_hint "Check: journalctl --user -u ${service_name}"
+        exit 1
+    fi
     log_success "Systemd user service configured and started"
 elif [ "$init_system" = "systemd" ]; then
     # Systemd service configuration
@@ -624,9 +835,13 @@ WantedBy=multi-user.target
 EOF
 
     # Reload systemd and start service
-    systemctl daemon-reload
-    systemctl enable ${service_name}.service
-    systemctl start ${service_name}.service
+    quiet systemctl daemon-reload
+    quiet systemctl enable ${service_name}.service
+    if ! quiet systemctl start ${service_name}.service; then
+        log_error "Failed to start systemd service ${service_name}"
+        log_hint "Check: journalctl -u ${service_name}"
+        exit 1
+    fi
     log_success "Systemd service configured and started"
 elif [ "$init_system" = "procd" ]; then
     # procd service configuration (OpenWrt)
@@ -668,8 +883,11 @@ EOF
 
     # Set permissions and enable service
     chmod +x "$service_file"
-    /etc/init.d/${service_name} enable
-    /etc/init.d/${service_name} start
+    quiet /etc/init.d/${service_name} enable
+    if ! quiet /etc/init.d/${service_name} start; then
+        log_error "Failed to start procd service ${service_name}"
+        exit 1
+    fi
     log_success "procd service configured and started"
 elif [ "$init_system" = "launchd" ]; then
     # macOS launchd service configuration
@@ -737,7 +955,7 @@ EOF
     # Load and start the service
     if [ "$is_user_install" = true ]; then
         # User-level service
-        if launchctl bootstrap gui/$(id -u) "$plist_file"; then
+        if quiet launchctl bootstrap gui/$(id -u) "$plist_file"; then
             log_success "User-level launchd service configured and started"
         else
             log_error "Failed to load user-level launchd service"
@@ -745,7 +963,7 @@ EOF
         fi
     else
         # System-level service
-        if launchctl bootstrap system "$plist_file"; then
+        if quiet launchctl bootstrap system "$plist_file"; then
             log_success "System-level launchd service configured and started"
         else
             log_error "Failed to load system-level launchd service"
@@ -782,26 +1000,24 @@ script
 end script
 EOF
     # enable Upstart unit
-    initctl reload-configuration
-    initctl start ${service_name}
+    quiet initctl reload-configuration
+    if ! quiet initctl start ${service_name}; then
+        log_error "Failed to start upstart service ${service_name}"
+        exit 1
+    fi
     log_success "Upstart service configured and started"
 else
     log_error "Unsupported or unknown init system detected: $init_system"
-    log_error "Supported init systems: systemd, openrc, procd, launchd"
+    log_hint "Supported init systems: systemd, openrc, procd, launchd, upstart"
     exit 1
 fi
 
 echo ""
-echo -e "${WHITE}===========================================${NC}"
 if [ -f /etc/NIXOS ]; then
-    log_success "Komari-agent binary installed!"
-    log_warning "NixOS requires declarative service configuration."
-    log_info "Please add the service configuration to your NixOS config and rebuild."
+    printf '%b\n' "  ${GREEN}✓${NC} ${WHITE}Komari Agent binary installed${NC}"
+    log_hint "NixOS requires declarative service configuration; add the snippet above and rebuild."
 else
-    log_success "Komari-agent installation completed!"
+    printf '%b\n' "  ${GREEN}✓${NC} ${WHITE}Komari Agent installed and running${NC}"
 fi
-log_config "Service: ${GREEN}$service_name${NC}"
-log_config "Arguments: ${GREEN}$komari_args${NC}"
-echo -e "${WHITE}===========================================${NC}"
-
-
+printf '%b\n' "    ${DIM}Service:${NC} ${service_name}   ${DIM}Path:${NC} ${komari_agent_path}"
+echo ""
