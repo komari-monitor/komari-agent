@@ -23,9 +23,17 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            const tag = context.payload.release?.tag_name || core.getInput("tag");
+            const tag = (context.payload.release?.tag_name || context.payload.inputs?.tag || "").trim();
             if (!tag) {
               core.setFailed("No release tag was provided.");
+              return;
+            }
+
+            const tagRe = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+            if (!tagRe.test(tag) || tag.includes("..")) {
+              core.setFailed(
+                `Release tag rejected: expected ${String(tagRe)} (no whitespace, quotes, shell metachars, leading '-', '..', or '/'). Got: ${tag}`,
+              );
               return;
             }
 
