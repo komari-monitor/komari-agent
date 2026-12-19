@@ -1,6 +1,11 @@
 package server
 
 import (
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -17,58 +22,75 @@ func TestICMPPingerDefaultTrafficClass(t *testing.T) {
 	}
 }
 
-var testTargets = []struct {
-	target string
-}{
-	{"v6-sh-cm.oojj.de"},
-	{"2409:8c1e:8f80:2:6a::"},
-	{"[2409:8c1e:8f80:2:6a::]"},
-	{"[2409:8c1e:8f80:2:6a::]:80"},
-	{"v4-sh-cm.oojj.de"},
-	{"117.185.125.154"},
-	{"117.185.125.154:80"},
-}
-
 func TestICMPPing(t *testing.T) {
-	timeout := 3 * time.Second
-	for _, tt := range testTargets {
-		t.Run(tt.target, func(t *testing.T) {
-			latency, err := icmpPing(tt.target, timeout)
-			if latency < -1 {
-				t.Errorf("ICMP ping %s: invalid latency %d", tt.target, latency)
+	for _, target := range []string{"127.0.0.1", "127.0.0.1:80", "::1", "[::1]", "[::1]:80"} {
+		t.Run(target, func(t *testing.T) {
+			if target[0] != '1' {
+				l := loopbackListener(t, "tcp6")
+				l.Close()
 			}
-			if err != nil {
-				t.Errorf("ICMP ping %s error: %v", tt.target, err)
+			latency, err := icmpPing(target, 3*time.Second)
+			if errors.Is(err, os.ErrPermission) {
+				t.Skip("ICMP requires raw socket permissions")
+			}
+			if err != nil || latency < 0 {
+				t.Fatalf("latency=%d err=%v", latency, err)
 			}
 		})
 	}
 }
 
+func loopbackListener(t *testing.T, network string) net.Listener {
+	t.Helper()
+	addr := "127.0.0.1:0"
+	if network == "tcp6" {
+		addr = "[::1]:0"
+	}
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		if network == "tcp6" {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	return ln
+}
+
 func TestTCPPing(t *testing.T) {
-	timeout := 3 * time.Second
-	for _, tt := range testTargets {
-		t.Run(tt.target, func(t *testing.T) {
-			latency, err := tcpPing(tt.target, timeout)
-			if latency < -1 {
-				t.Errorf("TCP ping %s: invalid latency %d", tt.target, latency)
-			}
-			if err != nil {
-				t.Errorf("TCP ping %s error: %v", tt.target, err)
+	for _, network := range []string{"tcp4", "tcp6"} {
+		t.Run(network, func(t *testing.T) {
+			l := loopbackListener(t, network)
+			defer l.Close()
+			latency, err := tcpPing(l.Addr().String(), 3*time.Second)
+			if err != nil || latency < 0 {
+				t.Fatalf("latency=%d err=%v", latency, err)
 			}
 		})
 	}
 }
 
 func TestHTTPPing(t *testing.T) {
-	timeout := 3 * time.Second
-	for _, tt := range testTargets {
-		t.Run(tt.target, func(t *testing.T) {
-			latency, err := httpPing(tt.target, timeout)
-			if latency < -1 {
-				t.Errorf("HTTP ping %s: invalid latency %d", tt.target, latency)
+	for _, network := range []string{"tcp4", "tcp6"} {
+		t.Run(network, func(t *testing.T) {
+			l := loopbackListener(t, network)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/failed" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			srv.Listener.Close()
+			srv.Listener = l
+			srv.Start()
+			defer srv.Close()
+			for _, target := range []string{srv.URL, l.Addr().String()} {
+				if latency, err := httpPing(target, 3*time.Second); err != nil || latency < 0 {
+					t.Fatalf("latency=%d err=%v", latency, err)
+				}
 			}
-			if err != nil {
-				t.Errorf("HTTP ping %s error: %v", tt.target, err)
+			if _, err := httpPing(srv.URL+"/failed", 3*time.Second); err == nil {
+				t.Fatal("503 should fail")
 			}
 		})
 	}
