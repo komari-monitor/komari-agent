@@ -20,7 +20,7 @@ import (
 var flags = pkg_flags.GlobalConfig
 
 func DoUploadBasicInfoWorks() {
-	ticker := time.NewTicker(time.Duration(flags.InfoReportInterval) * time.Minute)
+	ticker := time.NewTicker(time.Duration(minPositiveInterval(flags.InfoReportInterval)) * time.Minute)
 	for range ticker.C {
 		err := uploadBasicInfo()
 		if err != nil {
