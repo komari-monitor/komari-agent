@@ -20,6 +20,7 @@ type Config struct {
 	DisableBtrfsQuota   bool    `json:"disable_btrfs_quota" env:"AGENT_DISABLE_BTRFS_QUOTA"`       // 禁用 btrfs qgroup 配额自动检测，磁盘总量/已用量回到 statfs
 	MonthRotate         int     `json:"month_rotate" env:"AGENT_MONTH_ROTATE"`                     // 流量统计的月份重置日期（0表示禁用）
 	MemoryIncludeCache  bool    `json:"memory_include_cache" env:"AGENT_MEMORY_INCLUDE_CACHE"`     // 包括缓存/缓冲区的内存使用情况
+	CgroupCPU           bool    `json:"cgroup_cpu" env:"AGENT_CGROUP_CPU"`                       // 使用容器 cgroup 的 CPU 使用率
 	MemoryReportRawUsed bool    `json:"memory_report_raw_used" env:"AGENT_MEMORY_REPORT_RAW_USED"` // 使用原始内存使用情况报告
 	CustomDNS           string  `json:"custom_dns" env:"AGENT_CUSTOM_DNS"`                         // 使用的自定义DNS服务器
 	EnableGPU           bool    `json:"enable_gpu" env:"AGENT_ENABLE_GPU"`                         // 启用详细GPU监控

@@ -29,6 +29,11 @@ type CpuInfo struct {
 // CpuUsage returns the current overall CPU utilization percentage without
 // re-reading static hardware metadata.
 func CpuUsage() float64 {
+	if flags.CgroupCPU {
+		if pct, ok := cgroupCPUUsage(); ok {
+			return pct
+		}
+	}
 	percentages, err := cpu.Percent(0, false)
 	if err == nil && len(percentages) > 0 {
 		return percentages[0]
