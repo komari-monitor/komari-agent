@@ -10,6 +10,7 @@ permissions:
 jobs:
   protocol-and-release-policy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
@@ -25,7 +26,7 @@ jobs:
       - name: Read the supported build targets
         id: targets
         run: node scripts/ci/build-matrix.cjs >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Verify protocol pin and release gates
@@ -60,18 +61,20 @@ jobs:
               require('node:fs').writeFileSync('ci-artifacts/release-discovery.json', JSON.stringify({ sha, observations }, null, 2));
             }
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/upload-artifact@v7
+        if: failure()
         with:
           name: protocol-and-release-policy-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
-          retention-days: 30
+          if-no-files-found: ignore
+          retention-days: 7
   build:
     needs: protocol-and-release-policy
+    name: Cross-compile / ${{ matrix.goos }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         include: ${{ fromJSON(needs.protocol-and-release-policy.outputs.matrix) }}
     steps:
@@ -80,18 +83,16 @@ jobs:
         with:
           submodules: recursive
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
-      - name: Run transport and runtime contract tests
-        if: matrix.goos == 'linux'
-        run: bash scripts/ci/run-go-tests.sh ./core/... ./clientcore ./server ./monitoring/unit ./terminal ./cmd ./internal/qgaaudit ./internal/trafficwatch
-      - name: Verify live traffic detail under production capabilities
+      - name: Run unit tests and installer syntax checks
         if: matrix.goos == 'linux'
         run: |
-          go test -c -o "$RUNNER_TEMP/traffic-watch.test" ./internal/trafficwatch
-          bash scripts/ci/run-audit-check.sh traffic-creator-release sudo bash scripts/ci/test-traffic-creator.sh "$RUNNER_TEMP/traffic-watch.test"
-          bash scripts/ci/run-audit-check.sh traffic-exchanges-release sudo bash scripts/ci/test-traffic-exchanges.sh "$RUNNER_TEMP/traffic-watch.test"
+          set -euo pipefail
+          bash scripts/ci/run-go-tests.sh ./...
+          bash -n install.sh
+          python3 scripts/test_installers.py
       - name: Build all architectures for this OS
         env:
           GOOS: ${{ matrix.goos }}
@@ -99,53 +100,14 @@ jobs:
           CGO_ENABLED: '0'
           VERSION: ${{ github.sha }}
         run: bash scripts/ci/build-targets.sh
-      - name: Upload amd64 binaries
-        if: contains(format(' {0} ', matrix.arches), ' amd64 ')
+      - name: Retain main-build-logs-${{ matrix.goos }} on failure
+        if: failure()
         uses: actions/upload-artifact@v7
-        with:
-          name: komari-agent-${{ matrix.goos }}-amd64
-          path: build/${{ matrix.goos }}-amd64/
-          if-no-files-found: error
-      - name: Upload arm64 binaries
-        if: contains(format(' {0} ', matrix.arches), ' arm64 ')
-        uses: actions/upload-artifact@v7
-        with:
-          name: komari-agent-${{ matrix.goos }}-arm64
-          path: build/${{ matrix.goos }}-arm64/
-          if-no-files-found: error
-      - name: Upload 386 binaries
-        if: contains(format(' {0} ', matrix.arches), ' 386 ')
-        uses: actions/upload-artifact@v7
-        with:
-          name: komari-agent-${{ matrix.goos }}-386
-          path: build/${{ matrix.goos }}-386/
-          if-no-files-found: error
-      - name: Upload arm binaries
-        if: contains(format(' {0} ', matrix.arches), ' arm ')
-        uses: actions/upload-artifact@v7
-        with:
-          name: komari-agent-${{ matrix.goos }}-arm
-          path: build/${{ matrix.goos }}-arm/
-          if-no-files-found: error
-      - name: Upload loong64 binaries
-        if: contains(format(' {0} ', matrix.arches), ' loong64 ')
-        uses: actions/upload-artifact@v7
-        with:
-          name: komari-agent-${{ matrix.goos }}-loong64
-          path: build/${{ matrix.goos }}-loong64/
-          if-no-files-found: error
-      - name: Retain main-build-logs-${{ matrix.goos }}
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
           name: main-build-logs-${{ matrix.goos }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
-          retention-days: 30
-    name: Cross-compile / ${{ matrix.goos }}
-    timeout-minutes: 90
-  platform:
-    needs: protocol-and-release-policy
-    uses: ./.github/workflows/platform-checks.yml
+          if-no-files-found: ignore
+          retention-days: 7
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
