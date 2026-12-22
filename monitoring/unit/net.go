@@ -154,29 +154,40 @@ var (
 		"fwpr":    {},
 	}
 
-	// 默认排除的 L3 隧道/虚拟覆盖网络接口前缀，避免与物理出口网卡重复计费。
+	// 默认排除的 L3 隧道/虚拟覆盖网络接口前缀（无歧义），避免与物理出口网卡重复计费。
 	// 用户通过 IncludeNics 显式指定的白名单仍优先包含。
 	defaultVirtualTunnelPrefixes = []string{
 		"tailscale",
-		"wg",
-		"tun",
 		"utun",
-		"zt",
+		"tunl",
 		"mqvpn",
 		"xray",
-		"sing",
+		"sing-box",
+		"singbox",
 		"mihomo",
-		"meta",
 		"warp",
 		"cfwarp",
 		"cilium",
 		"cali",
 		"kube-ipvs",
 		"dummy",
-		"sit",
-		"gre",
+		"gretap",
 		"ip6tnl",
 		"ipip",
+		"vxlan",
+		"geneve",
+		"nebula",
+		"clash",
+		"zt",
+	}
+
+	// 短前缀要求精确匹配，或紧跟数字/分隔符（._-），避免误排 site0、green0、metal0 等网卡。
+	defaultVirtualTunnelBoundaryPrefixes = []string{
+		"wg",
+		"tun",
+		"sit",
+		"gre",
+		"meta",
 	}
 )
 
@@ -429,13 +440,33 @@ func shouldInclude(nicName string, includeNics, excludeNics map[string]struct{})
 	}
 
 	// 未配置白名单时，默认排除常见 L3 隧道/虚拟覆盖接口以防与物理网卡重复计数
-	for _, prefix := range defaultVirtualTunnelPrefixes {
-		if strings.HasPrefix(nicName, prefix) {
-			return false
-		}
+	if isDefaultVirtualTunnel(nicName) {
+		return false
 	}
 
 	return true
+}
+
+func isDefaultVirtualTunnel(nicName string) bool {
+	lower := strings.ToLower(nicName)
+	for _, prefix := range defaultVirtualTunnelPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range defaultVirtualTunnelBoundaryPrefixes {
+		if !strings.HasPrefix(lower, prefix) {
+			continue
+		}
+		if len(lower) == len(prefix) {
+			return true
+		}
+		next := lower[len(prefix)]
+		if (next >= '0' && next <= '9') || next == '.' || next == '_' || next == '-' {
+			return true
+		}
+	}
+	return false
 }
 
 func InterfaceList() ([]string, error) {

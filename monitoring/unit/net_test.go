@@ -406,3 +406,22 @@ func TestCountProcNetFile(t *testing.T) {
 		})
 	}
 }
+
+func TestIsDefaultVirtualTunnel(t *testing.T) {
+	excluded := []string{
+		"tailscale0", "wg0", "wg-home", "tun", "tun0", "utun3", "tunl0",
+		"sit0", "gre0", "gretap0", "vxlan0", "geneve0", "nebula1", "clash0",
+		"Meta", "meta0", "sing-box", "singbox0", "mihomo0", "zt1234",
+	}
+	for _, name := range excluded {
+		if shouldInclude(name, nil, nil) {
+			t.Errorf("expected virtual tunnel %q to be excluded by default", name)
+		}
+	}
+	included := []string{"eth0", "ens3", "enp0s3", "eno1", "bond0", "wlan0", "site0", "green0", "metal0"}
+	for _, name := range included {
+		if !shouldInclude(name, nil, nil) {
+			t.Errorf("expected interface %q to remain included by default", name)
+		}
+	}
+}
