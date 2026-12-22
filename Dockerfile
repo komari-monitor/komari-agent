@@ -16,6 +16,7 @@ COPY --chmod=755 --chown=komari:komari komari-agent-${TARGETOS}-${TARGETARCH} /a
 RUN touch /.komari-agent-container
 
 ENV AGENT_AUTO_DISCOVERY_FILE=/var/lib/komari/auto-discovery.json
+ENV GODEBUG=disablethp=1
 
 USER komari
 

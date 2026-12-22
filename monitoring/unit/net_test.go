@@ -2,6 +2,8 @@ package monitoring
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -202,6 +204,80 @@ func TestShouldInclude(t *testing.T) {
 			},
 			expected: false,
 		},
+		{
+			name:        "tailscale tunnel excluded by default",
+			nicName:     "tailscale0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:        "wireguard tunnel excluded by default",
+			nicName:     "wg0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:        "tun interface excluded by default",
+			nicName:     "tun0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:        "utun interface excluded by default",
+			nicName:     "utun0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:        "mqvpn tunnel excluded by default",
+			nicName:     "mqvpn0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:        "xray tun excluded by default",
+			nicName:     "xray_tun",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:        "zerotier interface excluded by default",
+			nicName:     "zt0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:    "explicit includeNics overrides default tunnel exclusion",
+			nicName: "wg0",
+			includeNics: map[string]struct{}{
+				"wg*": {},
+			},
+			excludeNics: nil,
+			expected:    true,
+		},
+		{
+			name:    "explicit includeNics allows tun0",
+			nicName: "tun0",
+			includeNics: map[string]struct{}{
+				"tun0": {},
+			},
+			excludeNics: nil,
+			expected:    true,
+		},
+		{
+			name:        "physical ens3 included by default",
+			nicName:     "ens3",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -299,4 +375,34 @@ func TestNetworkSpeedWithNicFilters(t *testing.T) {
 
 	t.Logf("With excludeNics - TotalUp: %d, TotalDown: %d, UpSpeed: %d/s, DownSpeed: %d/s",
 		totalUp, totalDown, upSpeed, downSpeed)
+}
+
+func TestCountProcNetFile(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		content string
+		want    int
+	}{
+		{name: "empty", content: "", want: 0},
+		{name: "header only", content: "  sl  local_address rem_address\n", want: 0},
+		{name: "two rows with trailing newline", content: "header\n row1\n row2\n", want: 2},
+		{name: "no trailing newline", content: "header\n row1\n row2", want: 2},
+		{name: "skips blank lines", content: "header\n\n   \t \n row1\n\n row2\n", want: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_"))
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := countProcNetFile(path)
+			if err != nil {
+				t.Fatalf("countProcNetFile error = %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("countProcNetFile = %d, want %d", got, tc.want)
+			}
+		})
+	}
 }

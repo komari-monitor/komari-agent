@@ -1,8 +1,8 @@
 package monitoring
 
 import (
-	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -90,6 +90,13 @@ func countProcNetFiles(root string, names ...string) (int, error) {
 	return total, nil
 }
 
+var procNetBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 8192)
+		return &buf
+	},
+}
+
 func countProcNetFile(path string) (int, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -97,19 +104,37 @@ func countProcNetFile(path string) (int, error) {
 	}
 	defer file.Close()
 
+	bufPtr := procNetBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer procNetBufPool.Put(bufPtr)
+
 	count := 0
-	scanner := bufio.NewScanner(file)
-	header := true
-	for scanner.Scan() {
-		if header {
-			header = false
-			continue
+	inHeader := true
+	hasNonSpace := false
+	for {
+		n, readErr := file.Read(buf)
+		for _, c := range buf[:n] {
+			if c == '\n' {
+				if inHeader {
+					inHeader = false
+				} else if hasNonSpace {
+					count++
+				}
+				hasNonSpace = false
+			} else if c != ' ' && c != '\t' && c != '\r' && c != '\v' && c != '\f' {
+				hasNonSpace = true
+			}
 		}
-		if strings.TrimSpace(scanner.Text()) != "" {
-			count++
+		if readErr != nil {
+			if readErr == io.EOF {
+				if !inHeader && hasNonSpace {
+					count++
+				}
+				return count, nil
+			}
+			return 0, readErr
 		}
 	}
-	return count, scanner.Err()
 }
 
 var (
@@ -127,6 +152,31 @@ var (
 		"tap":     {},
 		"fwbr":    {},
 		"fwpr":    {},
+	}
+
+	// 默认排除的 L3 隧道/虚拟覆盖网络接口前缀，避免与物理出口网卡重复计费。
+	// 用户通过 IncludeNics 显式指定的白名单仍优先包含。
+	defaultVirtualTunnelPrefixes = []string{
+		"tailscale",
+		"wg",
+		"tun",
+		"utun",
+		"zt",
+		"mqvpn",
+		"xray",
+		"sing",
+		"mihomo",
+		"meta",
+		"warp",
+		"cfwarp",
+		"cilium",
+		"cali",
+		"kube-ipvs",
+		"dummy",
+		"sit",
+		"gre",
+		"ip6tnl",
+		"ipip",
 	}
 )
 
@@ -360,7 +410,7 @@ func shouldInclude(nicName string, includeNics, excludeNics map[string]struct{})
 		}
 	}
 
-	// 如果定义了白名单，则只包括白名单中的接口
+	// 如果定义了白名单，则只包括白名单中的接口（允许显式放行隧道网卡）
 	for pattern := range includeNics {
 		if matched, _ := filepath.Match(pattern, nicName); matched {
 			return true
@@ -374,7 +424,18 @@ func shouldInclude(nicName string, includeNics, excludeNics map[string]struct{})
 		}
 	}
 
-	return len(includeNics) == 0 // 如果没有定义白名单，则默认包含所有非回环接口
+	if len(includeNics) > 0 {
+		return false
+	}
+
+	// 未配置白名单时，默认排除常见 L3 隧道/虚拟覆盖接口以防与物理网卡重复计数
+	for _, prefix := range defaultVirtualTunnelPrefixes {
+		if strings.HasPrefix(nicName, prefix) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func InterfaceList() ([]string, error) {

@@ -1,7 +1,6 @@
 package monitoring
 
 import (
-	"runtime"
 	"testing"
 )
 
@@ -100,13 +99,7 @@ func TestParseGPUTemperaturePreservesDecimalsAndRejectsMissing(t *testing.T) {
 
 	// Verify real NVIDIA collector leaves Temperature nil when sensor reports [N/A]
 	// and preserves 0.0 when sensor reports 0 C.
-	nvidiaPayload := []byte(`<nvidia_smi_log>
-		<gpu><product_name>GPU NA</product_name><utilization><gpu_util>10 %</gpu_util></utilization><fb_memory_usage><total>8192 MiB</total><used>1024 MiB</used></fb_memory_usage><temperature><gpu_temp>[N/A]</gpu_temp></temperature></gpu>
-		<gpu><product_name>GPU Zero</product_name><utilization><gpu_util>15 %</gpu_util></utilization><fb_memory_usage><total>8192 MiB</total><used>2048 MiB</used></fb_memory_usage><temperature><gpu_temp>0 C</gpu_temp></temperature></gpu>
-	</nvidia_smi_log>`)
-	if runtime.GOOS == "windows" {
-		nvidiaPayload = []byte("GPU NA, 10, 8192, 1024, [N/A]\nGPU Zero, 15, 8192, 2048, 0\n")
-	}
+	nvidiaPayload := []byte("GPU NA, 10, 8192, 1024, [N/A]\nGPU Zero, 15, 8192, 2048, 0\n")
 	smi := &NvidiaSMI{data: nvidiaPayload}
 	nvidiaInfos, err := smi.GatherDetailedInfo()
 	if err != nil || len(nvidiaInfos) != 2 {

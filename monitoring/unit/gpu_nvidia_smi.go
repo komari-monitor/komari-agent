@@ -6,13 +6,11 @@ package monitoring
 import (
 	"context"
 	"encoding/csv"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -53,33 +51,20 @@ func (smi *NvidiaSMI) Start() error {
 		}
 		smi.BinPath = binPath
 	}
-	if runtime.GOOS == "windows" {
-		// Full XML includes process names that Windows drivers can encode using
-		// the local code page. Query only GPU fields, excluding that process list.
-		data, err := runGPUCommand(smi.BinPath,
-			"--query-gpu=name,utilization.gpu,memory.total,memory.used,temperature.gpu",
-			"--format=csv,noheader,nounits")
-		if err != nil {
-			return fmt.Errorf("query NVIDIA GPU counters: %w", err)
-		}
-		smi.data = data
-	} else {
-		data, err := runGPUCommand(smi.BinPath, "-q", "-x")
-		if err != nil {
-			return fmt.Errorf("query NVIDIA GPU counters: %w", err)
-		}
-		smi.data = data
+	// Query only the fields Komari reports, avoiding full XML serialization and
+	// process lists that can contain non-UTF-8 text on some drivers.
+	data, err := runGPUCommand(smi.BinPath,
+		"--query-gpu=name,utilization.gpu,memory.total,memory.used,temperature.gpu",
+		"--format=csv,noheader,nounits")
+	if err != nil {
+		return fmt.Errorf("query NVIDIA GPU counters: %w", err)
 	}
+	smi.data = data
 	return nil
 }
 
 func (smi *NvidiaSMI) stats() (nvidiaSMIXMLResult, error) {
-	if runtime.GOOS == "windows" {
-		return parseNvidiaGPUCSV(smi.data)
-	}
-	var stats nvidiaSMIXMLResult
-	err := xml.Unmarshal(smi.data, &stats)
-	return stats, err
+	return parseNvidiaGPUCSV(smi.data)
 }
 
 func parseNvidiaGPUCSV(data []byte) (nvidiaSMIXMLResult, error) {

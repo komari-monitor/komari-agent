@@ -3,10 +3,55 @@ package monitoring
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/komari-monitor/komari-agent/core/runtimeconfig"
 	"github.com/shirou/gopsutil/v4/disk"
 )
+
+var (
+	diskUsageFunc      = disk.Usage
+	diskPartitionsFunc = disk.Partitions
+	diskCacheNow       = time.Now
+)
+
+const diskPartitionsCacheTTL = 30 * time.Second
+
+var diskPartitionsCache struct {
+	mu         sync.Mutex
+	partitions []disk.PartitionStat
+	fetchedAt  time.Time
+}
+
+func resetDiskPartitionsCache() {
+	diskPartitionsCache.mu.Lock()
+	diskPartitionsCache.partitions = nil
+	diskPartitionsCache.fetchedAt = time.Time{}
+	diskPartitionsCache.mu.Unlock()
+}
+
+func cachedDiskPartitions() ([]disk.PartitionStat, error) {
+	now := diskCacheNow()
+	diskPartitionsCache.mu.Lock()
+	if diskPartitionsCache.partitions != nil && now.Sub(diskPartitionsCache.fetchedAt) < diskPartitionsCacheTTL {
+		cached := diskPartitionsCache.partitions
+		diskPartitionsCache.mu.Unlock()
+		return cached, nil
+	}
+	diskPartitionsCache.mu.Unlock()
+
+	parts, err := diskPartitionsFunc(true)
+	if err != nil {
+		return nil, err
+	}
+
+	diskPartitionsCache.mu.Lock()
+	diskPartitionsCache.partitions = parts
+	diskPartitionsCache.fetchedAt = diskCacheNow()
+	diskPartitionsCache.mu.Unlock()
+	return parts, nil
+}
 
 type DiskInfo struct {
 	Total uint64 `json:"total"`
@@ -17,7 +62,7 @@ func Disk() DiskInfo {
 	config := runtimeconfig.Current()
 	diskinfo := DiskInfo{}
 	// 获取所有分区，使用 true 避免物理磁盘被 gopsutil 错误排除
-	usage, err := disk.Partitions(true)
+	usage, err := cachedDiskPartitions()
 	if err != nil {
 		diskinfo.Total = 0
 		diskinfo.Used = 0
@@ -28,7 +73,7 @@ func Disk() DiskInfo {
 			for _, mountpoint := range includeMounts {
 				mountpoint = strings.TrimSpace(mountpoint)
 				if mountpoint != "" {
-					u, err := disk.Usage(mountpoint)
+					u, err := diskUsageFunc(mountpoint)
 					if err != nil {
 						continue
 					} else {
@@ -43,7 +88,7 @@ func Disk() DiskInfo {
 
 			for _, part := range usage {
 				if isPhysicalDisk(part) {
-					u, err := disk.Usage(part.Mountpoint)
+					u, err := diskUsageFunc(part.Mountpoint)
 					if err != nil {
 						continue
 					}
@@ -77,15 +122,8 @@ func Disk() DiskInfo {
 	return diskinfo
 }
 
-// isPhysicalDisk 判断分区是否为物理磁盘
-func isPhysicalDisk(part disk.PartitionStat) bool {
-	// 对于LXC等基于loop的根文件系统，始终包含根挂载点
-	if part.Mountpoint == "/" {
-		return true
-	}
-	mountpoint := strings.ToLower(part.Mountpoint)
-	// 排除挂载点
-	var mountpointsToExcludePerfix = []string{
+var (
+	mountpointsToExcludePrefix = []string{
 		"/tmp",
 		"/var/tmp",
 		"/dev",
@@ -99,25 +137,8 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 		"/etc/host", // /etc/hosts,/etc/hostname
 		"/nix/store",
 	}
-	for _, mp := range mountpointsToExcludePerfix {
-		if mountpoint == mp || strings.HasPrefix(mountpoint, mp) {
-			return false
-		}
-	}
 
-	fstype := strings.ToLower(part.Fstype)
-
-	// 针对 Linux autofs：排除自动挂载的 trigger，真实文件系统会作为单独分区出现不会被排除。
-	// 将 autofs 视为“非物理磁盘”可以避免重复统计容量。
-	if fstype == "autofs" && !strings.HasPrefix(part.Device, "/dev/") {
-		return false
-	}
-
-	// 针对 Linux 下通过 ntfs-3g 挂载的 NTFS 分区 (fuseblk)，这是实际物理磁盘，不应排除
-	if fstype == "fuseblk" {
-		return true
-	}
-	var fstypeToExclude = []string{
+	fstypeToExclude = []string{
 		"tmpfs",
 		"devtmpfs",
 		"udev",
@@ -137,6 +158,33 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 		"debugfs",
 		"binfmt_misc",
 		"securityfs",
+	}
+)
+
+// isPhysicalDisk 判断分区是否为物理磁盘
+func isPhysicalDisk(part disk.PartitionStat) bool {
+	// 对于LXC等基于loop的根文件系统，始终包含根挂载点
+	if part.Mountpoint == "/" {
+		return true
+	}
+	mountpoint := strings.ToLower(part.Mountpoint)
+	for _, mp := range mountpointsToExcludePrefix {
+		if mountpoint == mp || strings.HasPrefix(mountpoint, mp) {
+			return false
+		}
+	}
+
+	fstype := strings.ToLower(part.Fstype)
+
+	// 针对 Linux autofs：排除自动挂载的 trigger，真实文件系统会作为单独分区出现不会被排除。
+	// 将 autofs 视为“非物理磁盘”可以避免重复统计容量。
+	if fstype == "autofs" && !strings.HasPrefix(part.Device, "/dev/") {
+		return false
+	}
+
+	// 针对 Linux 下通过 ntfs-3g 挂载的 NTFS 分区 (fuseblk)，这是实际物理磁盘，不应排除
+	if fstype == "fuseblk" {
+		return true
 	}
 	for _, fs := range fstypeToExclude {
 		if fstype == fs || strings.HasPrefix(fstype, fs) {
@@ -170,7 +218,7 @@ func DiskList() ([]string, error) {
 			}
 		}
 	} else {
-		usage, err := disk.Partitions(true)
+		usage, err := cachedDiskPartitions()
 		if err != nil {
 			return nil, err
 		}

@@ -89,8 +89,7 @@ func CollectReport() Report {
 	data := Report{}
 	config := runtimeconfig.Current()
 
-	cpu := unit.Cpu()
-	cpuUsage := cpu.CPUUsage
+	cpuUsage := unit.CpuUsage()
 	if cpuUsage <= 0.001 {
 		cpuUsage = 0.001
 	}
