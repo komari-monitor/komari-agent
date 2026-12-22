@@ -91,15 +91,7 @@ func ensureInitLocked() {
 	if staticCache == nil {
 		staticCache = make(map[string][]TrafficData)
 	}
-	if config.DataPreserveDay == 0 {
-		config.DataPreserveDay = DefaultDataPreserveDay
-	}
-	if config.DetectInterval == 0 {
-		config.DetectInterval = DefaultDetectInterval
-	}
-	if config.SaveInterval == 0 {
-		config.SaveInterval = DefaultSaveInterval
-	}
+	config = configOrDefault(config)
 }
 
 func loadFromFileLocked() error {
@@ -158,16 +150,22 @@ func saveToFileLocked() error {
 	return os.Rename(tmp, SaveFilePath)
 }
 
+// positiveDurationSeconds 回退不能表示正 Duration 的间隔（包括 NaN 和亚纳秒值）。
+func positiveDurationSeconds(v, fallback float64) (float64, time.Duration) {
+	d := time.Duration(v * float64(time.Second))
+	if !(v > 0) || d <= 0 {
+		v = fallback
+		d = time.Duration(v * float64(time.Second))
+	}
+	return v, d
+}
+
 func configOrDefault(c NetStaticConfig) NetStaticConfig {
-	if c.DataPreserveDay == 0 {
+	if c.DataPreserveDay <= 0 {
 		c.DataPreserveDay = DefaultDataPreserveDay
 	}
-	if c.DetectInterval == 0 {
-		c.DetectInterval = DefaultDetectInterval
-	}
-	if c.SaveInterval == 0 {
-		c.SaveInterval = DefaultSaveInterval
-	}
+	c.DetectInterval, _ = positiveDurationSeconds(c.DetectInterval, DefaultDetectInterval)
+	c.SaveInterval, _ = positiveDurationSeconds(c.SaveInterval, DefaultSaveInterval)
 	return c
 }
 
@@ -246,21 +244,23 @@ func flushCacheLocked(ts uint64) {
 	staticCache = make(map[string][]TrafficData)
 }
 
-// startGoroutinesLocked 启动采集和保存的 goroutines（调用前必须已持有锁）
-func startGoroutinesLocked() {
-	detect := detectTicker.C
-	save := saveTicker.C
-	stop := stopCh
+// startGoroutinesLocked 启动采集和保存的 goroutines（调用前必须已持有锁）。
+// 当前轮次的 detect/save/stop 必须以参数传入并由 goroutine 捕获：
+// SetNewConfig()/Stop() 覆盖包级全局变量时，尚未退出的旧 goroutine 不会读到
+// 新一轮对象（数据竞态），且能凭本轮 stop 及时退出（不泄漏）。
+func startGoroutinesLocked(detect *time.Ticker, save *time.Ticker, stop chan struct{}) {
+	detectC := detect.C
+	saveC := save.C
 	go func() {
 		for {
 			select {
-			case <-detect:
+			case <-detectC:
 				mu.Lock()
 				if running && stopCh == stop {
 					sampleOnceLocked()
 				}
 				mu.Unlock()
-			case t := <-save:
+			case t := <-saveC:
 				mu.Lock()
 				if running && stopCh == stop {
 					flushCacheLocked(uint64(t.Unix()))
@@ -307,13 +307,15 @@ func StartOrContinue() error {
 		return err
 	}
 	// 启动 ticker
-	detectTicker = time.NewTicker(time.Duration(config.DetectInterval * float64(time.Second)))
-	saveTicker = time.NewTicker(time.Duration(config.SaveInterval * float64(time.Second)))
+	_, detectInterval := positiveDurationSeconds(config.DetectInterval, DefaultDetectInterval)
+	_, saveInterval := positiveDurationSeconds(config.SaveInterval, DefaultSaveInterval)
+	detectTicker = time.NewTicker(detectInterval)
+	saveTicker = time.NewTicker(saveInterval)
 	stopCh = make(chan struct{})
 	running = true
 
 	// 启动 goroutines
-	startGoroutinesLocked()
+	startGoroutinesLocked(detectTicker, saveTicker, stopCh)
 	return nil
 }
 
@@ -453,19 +455,19 @@ func GetTotalTrafficBetween(start, end uint64) (map[string]TrafficData, error) {
 	return res, nil
 }
 
-// SetNewConfig 设置新的配置，config中的值如果为0则表示不修改对应的配置项
+// SetNewConfig 设置新的配置，config 中非正或不能表示正 Duration 的间隔表示不修改对应配置项。
 func SetNewConfig(newCfg NetStaticConfig) error {
 	mu.Lock()
 	defer mu.Unlock()
 	ensureInitLocked()
-	// 合并新配置
-	if newCfg.DataPreserveDay != 0 {
+	// 合并新配置；无效字段不写入持久化配置，0 保持原有哨兵语义。
+	if newCfg.DataPreserveDay > 0 {
 		store.Config.DataPreserveDay = newCfg.DataPreserveDay
 	}
-	if newCfg.DetectInterval != 0 {
+	if newCfg.DetectInterval > 0 && time.Duration(newCfg.DetectInterval*float64(time.Second)) > 0 {
 		store.Config.DetectInterval = newCfg.DetectInterval
 	}
-	if newCfg.SaveInterval != 0 {
+	if newCfg.SaveInterval > 0 && time.Duration(newCfg.SaveInterval*float64(time.Second)) > 0 {
 		store.Config.SaveInterval = newCfg.SaveInterval
 	}
 	// Nics: nil 表示不修改；非 nil 则更新（空切片表示监控所有网卡）
@@ -491,12 +493,14 @@ func SetNewConfig(newCfg NetStaticConfig) error {
 		close(stopCh)
 
 		// 重新创建 ticker 和 channel
-		detectTicker = time.NewTicker(time.Duration(cfg.DetectInterval * float64(time.Second)))
-		saveTicker = time.NewTicker(time.Duration(cfg.SaveInterval * float64(time.Second)))
+		_, detectInterval := positiveDurationSeconds(cfg.DetectInterval, DefaultDetectInterval)
+		_, saveInterval := positiveDurationSeconds(cfg.SaveInterval, DefaultSaveInterval)
+		detectTicker = time.NewTicker(detectInterval)
+		saveTicker = time.NewTicker(saveInterval)
 		stopCh = make(chan struct{})
 
 		// 重新启动 goroutines
-		startGoroutinesLocked()
+		startGoroutinesLocked(detectTicker, saveTicker, stopCh)
 
 		// 当配置了指定网卡白名单时，清理不在白名单内的缓存与上次计数，避免无用数据积累
 		if len(cfg.Nics) > 0 {
