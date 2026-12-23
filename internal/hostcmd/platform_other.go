@@ -27,6 +27,9 @@ func apply([]string, io.Writer) error {
 func renewPanelTrust([]string, io.Writer) error {
 	return errors.New("Host panel trust renewal requires Linux systemd")
 }
+func syncPanelUpgrade([]string, io.Writer) error {
+	return errors.New("Host panel upgrade sync requires Linux systemd")
+}
 
 func trust([]string, io.Writer) error { return errors.New("host trust setup requires Linux systemd") }
 func migratePQ([]string, io.Writer) error {

@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
@@ -58,21 +57,6 @@ func fetchHelper(args []string, out io.Writer) error {
 	}
 	_, err = fmt.Fprintf(out, "Verified and cached %s %s/%s sha256=%s; no service was installed or changed.\n", payload.Version, payload.OS, payload.Arch, payload.SHA256)
 	return err
-}
-
-func validateReleaseTag(version string) error {
-	if version == "" || len(version) > 100 || strings.Contains(version, "..") {
-		return errors.New("an exact release tag is required (release builds embed it; local builds require explicitly staged artifacts)")
-	}
-	for _, r := range version {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._-+", r)) {
-			return errors.New("invalid release tag")
-		}
-	}
-	if version == "latest" || version == "." {
-		return errors.New("an exact release tag is required")
-	}
-	return nil
 }
 
 func newReleaseClient() *http.Client {

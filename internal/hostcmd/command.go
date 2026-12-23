@@ -18,7 +18,7 @@ var ReleaseVersion string
 
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: komari-host diagnose|migrate|migrate-pq|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-sandbox-egress|deny-sandbox-egress|authorize-plugin-job|install-media-unlock|sync-ipqa-export|prepare-plugin|import-evidence")
+		return errors.New("usage: komari-host diagnose|migrate|migrate-pq|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-sandbox-egress|deny-sandbox-egress|authorize-plugin-job|install-media-unlock|sync-ipqa-export|sync-panel-upgrade|prepare-plugin|import-evidence")
 	}
 	if len(args) == 2 && args[0] == pluginprobe.SandboxExecChildFlag {
 		return pluginprobe.ExecSandboxChild(args[1])
@@ -69,6 +69,8 @@ func Run(args []string, out io.Writer) error {
 		return writePQEnrollment(args[1:])
 	case "renew-panel-trust":
 		return renewPanelTrust(args[1:], out)
+	case "sync-panel-upgrade":
+		return syncPanelUpgrade(args[1:], out)
 	case "fetch-helper":
 		return fetchHelper(args[1:], out)
 	case "setup-rescue-ssh":

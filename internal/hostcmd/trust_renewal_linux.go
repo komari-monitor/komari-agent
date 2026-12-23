@@ -22,6 +22,7 @@ func renewPanelTrust(args []string, out io.Writer) error {
 	fs.SetOutput(out)
 	manifest := fs.String("manifest", "", "installed service manifest")
 	enable := fs.Bool("enable-timer", false, "enable automatic verification of signed panel key rotations")
+	skipUpgrade := fs.Bool("skip-upgrade", false, "skip checking for signed panel-triggered upgrades")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -88,6 +89,11 @@ func renewPanelTrust(args []string, out io.Writer) error {
 		return err
 	}
 	if reflect.DeepEqual(before, after) {
+		if !*skipUpgrade {
+			if upgradeErr := syncPanelUpgradeLocked(m, t, policy, out); upgradeErr != nil {
+				fmt.Fprintf(out, "Warning: panel upgrade check failed: %v\n", upgradeErr)
+			}
+		}
 		return nil
 	}
 	keysChanged := before.AgentPanelKey != after.AgentPanelKey || !reflect.DeepEqual(before.ControlPlaneKeys, after.ControlPlaneKeys)
@@ -112,6 +118,11 @@ func renewPanelTrust(args []string, out io.Writer) error {
 		}
 	}
 	_, err = fmt.Fprintf(out, "Verified panel trust revision %d\n", t.TrustRevision)
+	if err == nil && !*skipUpgrade {
+		if upgradeErr := syncPanelUpgradeLocked(m, t, policy, out); upgradeErr != nil {
+			fmt.Fprintf(out, "Warning: panel upgrade check failed: %v\n", upgradeErr)
+		}
+	}
 	return err
 }
 
