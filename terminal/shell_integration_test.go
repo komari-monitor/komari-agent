@@ -1,9 +1,12 @@
 package terminal
 
 import (
+	"bytes"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -50,7 +53,15 @@ func setAgentTestMetaInterval(t *testing.T, interval time.Duration) {
 	})
 }
 
+func setTestTempDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+}
+
 func TestPrepareShellIntegrationModes(t *testing.T) {
+	setTestTempDir(t, t.TempDir())
 	baseEnv := []string{"PATH=/usr/bin:/bin", "HOME=/root"}
 
 	disabled := prepareShellIntegration("/bin/bash", baseEnv, false)
@@ -93,6 +104,7 @@ func TestPrepareShellIntegrationModes(t *testing.T) {
 }
 
 func TestBashIntegrationScriptSyntaxAndEscaping(t *testing.T) {
+	setTestTempDir(t, t.TempDir())
 	bashBin, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash not installed")
@@ -135,6 +147,143 @@ printf '%s' "$out"
 	want := `a\\b\x3bc\x0ad\x0de&中文`
 	if string(outBytes) != want {
 		t.Fatalf("escape mismatch:\nwant %q\n got %q", want, string(outBytes))
+	}
+}
+
+func TestShellIntegrationFixedPathReuseAndRefresh(t *testing.T) {
+	tmpRoot := t.TempDir()
+	setTestTempDir(t, tmpRoot)
+	baseEnv := []string{"PATH=/usr/bin:/bin", "HOME=/root"}
+
+	first := prepareShellIntegration("/bin/bash", baseEnv, true)
+	second := prepareShellIntegration("/bin/bash", baseEnv, true)
+	if !first.enabled || !second.enabled {
+		t.Fatalf("expected bash shell integration enabled")
+	}
+	wantDir := filepath.Join(tmpRoot, "komari-si-"+sanitizePathToken(shellIntegrationUserKey()))
+	if filepath.Dir(first.args[1]) != wantDir {
+		t.Fatalf("expected fixed dir %q, got %q", wantDir, filepath.Dir(first.args[1]))
+	}
+	if first.args[1] != second.args[1] {
+		t.Fatalf("expected reused script path, got %q and %q", first.args[1], second.args[1])
+	}
+
+	// 内容一致时不应重写文件（保留原修改时间）
+	scriptPath := first.args[1]
+	past := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(scriptPath, past, past); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	reused := prepareShellIntegration("/bin/bash", baseEnv, true)
+	if !reused.enabled {
+		t.Fatalf("expected reused launch enabled")
+	}
+	info, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatalf("stat reused script: %v", err)
+	}
+	if !info.ModTime().Equal(past) {
+		t.Fatalf("expected unchanged script not to be rewritten: want mtime %v, got %v", past, info.ModTime())
+	}
+
+	// 内容变化（如升级二进制）时应原子刷新覆盖
+	embedded, err := embeddedShellScripts.ReadFile("scripts/shellIntegration-bash.sh")
+	if err != nil {
+		t.Fatalf("read embedded script: %v", err)
+	}
+	stale := append([]byte("# stale\n"), embedded[:len(embedded)-len("# stale\n")]...)
+	if err := os.WriteFile(scriptPath, stale, 0o600); err != nil {
+		t.Fatalf("write stale script: %v", err)
+	}
+	refreshed := prepareShellIntegration("/bin/bash", baseEnv, true)
+	if !refreshed.enabled {
+		t.Fatalf("expected refreshed launch enabled")
+	}
+	got, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read refreshed script: %v", err)
+	}
+	if !bytes.Equal(got, embedded) {
+		t.Fatalf("expected stale script to be refreshed to embedded contents")
+	}
+
+	// 外部删除后应自动重建原固定路径
+	if err := os.RemoveAll(wantDir); err != nil {
+		t.Fatalf("remove fixed dir: %v", err)
+	}
+	rebuilt := prepareShellIntegration("/bin/bash", baseEnv, true)
+	if !rebuilt.enabled || rebuilt.args[1] != scriptPath {
+		t.Fatalf("expected fixed dir to self-heal at %q, got %+v", scriptPath, rebuilt)
+	}
+}
+
+func TestShellIntegrationRejectsSymlinkAndSanitizesToken(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"  1000  ", "1000"},
+		{"DOMAIN\\user", "DOMAIN_user"},
+		{"../escape", "_escape"},
+		{"...", ""},
+		{"S-1-5-21-123", "S-1-5-21-123"},
+	}
+	for _, tc := range cases {
+		if got := sanitizePathToken(tc.raw); got != tc.want {
+			t.Fatalf("sanitizePathToken(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	tmpRoot := t.TempDir()
+	setTestTempDir(t, tmpRoot)
+	decoyDir := t.TempDir()
+	linkPath := shellScriptBaseDir()
+	if err := os.Symlink(decoyDir, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	launch := prepareShellIntegration("/bin/bash", []string{"PATH=/usr/bin:/bin", "HOME=/root"}, true)
+	if launch.enabled {
+		t.Fatalf("expected symlinked base dir to be rejected, got %+v", launch)
+	}
+	entries, err := os.ReadDir(decoyDir)
+	if err != nil {
+		t.Fatalf("readdir decoy: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected nothing written through symlink decoy dir, got %v", entries)
+	}
+	// 子目录为符号链接时也应拒绝
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.Mkdir(linkPath, 0o700); err != nil {
+		t.Fatalf("mkdir base: %v", err)
+	}
+	if err := os.Symlink(decoyDir, filepath.Join(linkPath, "zsh")); err != nil {
+		t.Fatalf("symlink zsh subdir: %v", err)
+	}
+	zshLaunch := prepareShellIntegration("/usr/bin/zsh", []string{"PATH=/usr/bin:/bin", "HOME=/root"}, true)
+	if zshLaunch.enabled {
+		t.Fatalf("expected symlinked zsh subdir to be rejected, got %+v", zshLaunch)
+	}
+	// 权限过宽时应自动收敛到 0700
+	if err := os.Chmod(linkPath, 0o755); err != nil {
+		t.Fatalf("chmod 755: %v", err)
+	}
+	fixed := prepareShellIntegration("/bin/bash", []string{"PATH=/usr/bin:/bin", "HOME=/root"}, true)
+	if !fixed.enabled {
+		t.Fatalf("expected bash launch to succeed after tightening mode")
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("lstat base: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected mode 0700, got %o", info.Mode().Perm())
 	}
 }
 

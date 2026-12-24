@@ -1,7 +1,9 @@
 package terminal
 
 import (
+	"bytes"
 	"embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,69 +22,114 @@ type shellIntegrationLaunch struct {
 	enabled bool
 }
 
-var (
-	shellScriptMu  sync.Mutex
-	shellScriptDir string
-)
+var shellScriptMu sync.Mutex
 
-func ensureShellScriptDir() (string, error) {
-	shellScriptMu.Lock()
-	defer shellScriptMu.Unlock()
-
-	if shellScriptDir != "" {
-		if info, err := os.Stat(shellScriptDir); err == nil && info.IsDir() {
-			return shellScriptDir, nil
+func sanitizePathToken(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
 		}
-		shellScriptDir = ""
 	}
+	return strings.Trim(b.String(), ".")
+}
 
-	dir, err := os.MkdirTemp("", "komari-si-*")
+func shellScriptBaseDir() string {
+	key := sanitizePathToken(shellIntegrationUserKey())
+	if key == "" {
+		key = "default"
+	}
+	return filepath.Join(os.TempDir(), "komari-si-"+key)
+}
+
+func ensurePrivateDir(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return validateShellScriptDir(dir)
+}
+
+func ensureShellScriptDirTree(baseDir, relDir string) error {
+	if err := ensurePrivateDir(baseDir); err != nil {
+		return err
+	}
+	if relDir == "." || relDir == "" {
+		return nil
+	}
+	cur := baseDir
+	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(relDir)), "/") {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if err := ensurePrivateDir(cur); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeFileAtomic(target string, data []byte) error {
+	tmpFile, err := os.CreateTemp(filepath.Dir(target), ".komari-si-*.tmp")
 	if err != nil {
-		return "", err
+		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", err
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
 	}
-	shellScriptDir = dir
-	return dir, nil
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func materializeScript(relEmbedPath, relDiskPath string) (string, error) {
-	baseDir, err := ensureShellScriptDir()
-	if err != nil {
-		return "", err
-	}
-	target := filepath.Join(baseDir, relDiskPath)
-	if info, statErr := os.Stat(target); statErr == nil && !info.IsDir() && info.Size() > 0 {
-		return target, nil
-	}
-
-	shellScriptMu.Lock()
-	defer shellScriptMu.Unlock()
-
-	// 重新检查并确保父目录在运行期临时清理后可自愈重建
-	if baseDir == "" {
-		baseDir = shellScriptDir
-	}
-	if _, statErr := os.Stat(baseDir); statErr != nil {
-		dir, mkErr := os.MkdirTemp("", "komari-si-*")
-		if mkErr != nil {
-			return "", mkErr
-		}
-		_ = os.Chmod(dir, 0o700)
-		shellScriptDir = dir
-		baseDir = dir
-	}
-	target = filepath.Join(baseDir, relDiskPath)
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return "", err
-	}
 	data, err := embeddedShellScripts.ReadFile(relEmbedPath)
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(target, data, 0o600); err != nil {
+
+	shellScriptMu.Lock()
+	defer shellScriptMu.Unlock()
+
+	baseDir := shellScriptBaseDir()
+	target := filepath.Join(baseDir, relDiskPath)
+	if err := ensureShellScriptDirTree(baseDir, filepath.Dir(relDiskPath)); err != nil {
+		return "", err
+	}
+
+	if info, statErr := os.Lstat(target); statErr == nil && isValidShellScriptFile(info) && info.Size() == int64(len(data)) {
+		if existing, readErr := os.ReadFile(target); readErr == nil && bytes.Equal(existing, data) {
+			return target, nil
+		}
+	}
+
+	if err := writeFileAtomic(target, data); err != nil {
 		return "", err
 	}
 	return target, nil

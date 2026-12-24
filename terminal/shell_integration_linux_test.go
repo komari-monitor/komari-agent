@@ -14,6 +14,7 @@ import (
 )
 
 func TestLinuxRealBashPTYAndProcMeta(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
 	bashPath, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash not found")
