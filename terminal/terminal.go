@@ -2,6 +2,9 @@ package terminal
 
 import (
 	"errors"
+	"log"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +46,24 @@ func getTerminalMetaInterval() time.Duration {
 type StartOptions struct {
 	ShellIntegration bool
 	Retention        time.Duration
+	Cwd              string
+}
+
+func resolveStartWorkingDir(requested, fallback string) string {
+	cleaned := strings.TrimSpace(requested)
+	if cleaned == "" || strings.ContainsRune(cleaned, 0) {
+		return fallback
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		log.Printf("ignoring invalid terminal cwd %q: %v", cleaned, err)
+		return fallback
+	}
+	if !info.IsDir() {
+		log.Printf("ignoring invalid terminal cwd %q: not a directory", cleaned)
+		return fallback
+	}
+	return cleaned
 }
 
 // Terminal 接口定义平台特定的终端操作

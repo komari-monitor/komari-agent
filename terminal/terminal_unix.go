@@ -71,9 +71,13 @@ func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 	baseEnv = upsertEnv(baseEnv, "LANG", "C.UTF-8")
 	baseEnv = upsertEnv(baseEnv, "LC_ALL", "C.UTF-8")
 
+	workingDir := resolveStartWorkingDir(opts.Cwd, "")
 	launch := prepareShellIntegration(shell, baseEnv, opts.ShellIntegration)
 	cmd := buildMotdShellCommand(shell, launch.args...)
 	cmd.Env = launch.env
+	if workingDir != "" {
+		cmd.Dir = workingDir
+	}
 	cmdline := launch.cmdline
 	shellIntegration := launch.enabled
 
@@ -82,6 +86,9 @@ func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 		// 若注入参数导致启动失败，回退到原始无注入直接启动逻辑
 		cmd = exec.Command(shell)
 		cmd.Env = baseEnv
+		if workingDir != "" {
+			cmd.Dir = workingDir
+		}
 		cmdline = shell
 		shellIntegration = false
 		tty, err = pty.Start(cmd)
@@ -96,6 +103,7 @@ func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 	return &terminalImpl{
 		shell:            shell,
 		cmdline:          cmdline,
+		workingDir:       workingDir,
 		shellIntegration: shellIntegration,
 		term: &unixTerminal{
 			tty:              tty,

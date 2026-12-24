@@ -27,6 +27,7 @@ func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 	if executable, err := os.Executable(); err == nil {
 		workingDir = filepath.Dir(executable)
 	}
+	workingDir = resolveStartWorkingDir(opts.Cwd, workingDir)
 
 	launch := prepareShellIntegration(shell, os.Environ(), opts.ShellIntegration)
 	commandLine := launch.cmdline

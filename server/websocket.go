@@ -410,6 +410,7 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 			RequestID        string `json:"request_id"`
 			ShellIntegration *bool  `json:"shell_integration,omitempty"`
 			RetentionSeconds int    `json:"retention_seconds,omitempty"`
+			Cwd              string `json:"cwd,omitempty"`
 		}
 		if err := v2.BindParams(params, &p); err == nil {
 			// 空 request_id 会绕过 terminalDials 去重且无法定位会话，拒绝以防 DoS。
@@ -422,7 +423,7 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 				shellIntegration = *p.ShellIntegration
 			}
 			retention := parseTerminalRetentionSeconds(p.RetentionSeconds)
-			go establishTerminalConnectionWithRetention(flags.Token, p.RequestID, flags.Endpoint, shellIntegration, retention)
+			go establishTerminalConnectionWithCwd(flags.Token, p.RequestID, flags.Endpoint, shellIntegration, retention, p.Cwd)
 			return true
 		} else {
 			log.Printf("bad v2 terminal params: %v", err)
@@ -487,6 +488,10 @@ func establishTerminalConnectionWithOptions(token, id, endpoint string, shellInt
 }
 
 func establishTerminalConnectionWithRetention(token, id, endpoint string, shellIntegration bool, retention time.Duration) {
+	establishTerminalConnectionWithCwd(token, id, endpoint, shellIntegration, retention, "")
+}
+
+func establishTerminalConnectionWithCwd(token, id, endpoint string, shellIntegration bool, retention time.Duration, cwd string) {
 	// 空 request_id 无法定位会话且会绕过拨号去重，直接拒绝。
 	if strings.TrimSpace(id) == "" {
 		return
@@ -567,6 +572,7 @@ func establishTerminalConnectionWithRetention(token, id, endpoint string, shellI
 			retry = terminal.StartTerminalWithOptions(conn, id, terminal.StartOptions{
 				ShellIntegration: shellIntegration,
 				Retention:        retention,
+				Cwd:              cwd,
 			})
 		}
 		_ = conn.Close()
