@@ -58,6 +58,7 @@ The "Supported since" column shows the first release tag in which the option its
 | `include_mountpoints` | `AGENT_INCLUDE_MOUNTPOINTS` | `--include-mountpoint` | Only count the listed mount points, semicolon-separated | `0.1.0` |
 | `zfs_pools` | `AGENT_ZFS_POOLS` | `--zfs-pools` | Collect SIZE/ALLOC capacity of specified ZFS pools via `zpool list` (comma- or semicolon-separated; `*` for all pools) | Unreleased |
 | `cgroup_cpu` | `AGENT_CGROUP_CPU` | `--cgroup-cpu` | Report CPU usage across the mounted Linux cgroup v2/v1 root as a percentage of available cores and quota. Disabled by default. The first sample and unavailable counters use system CPU usage. Load averages stay unchanged. | Unreleased |
+| `cgroup_memory` | `AGENT_CGROUP_MEMORY` | `--cgroup-memory` | Report the memory limit and usage including cache from the mounted Linux cgroup v2/v1 root. Disabled by default. An unlimited or unreadable cgroup falls back to system totals and usage together. | Unreleased |
 | `disk_total` | `AGENT_DISK_TOTAL` | `--disk-total` | Report a fixed disk total (e.g. `1G`, `512M`; K/M/G/T are 1024-based) and compute used space by scanning files; for btrfs quotas or container storage where `statfs` reports the whole pool | Unreleased |
 | `month_rotate` | `AGENT_MONTH_ROTATE` | `--month-rotate` | Day of month to reset traffic statistics, `0` disables | `0.1.0` |
 | `auto_discovery_key` | `AGENT_AUTO_DISCOVERY_KEY` | `--auto-discovery` | Auto-discovery key | `1.0.40` |
