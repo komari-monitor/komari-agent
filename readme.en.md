@@ -61,6 +61,7 @@ The "Supported since" column shows the first release tag in which the option its
 | `cgroup_memory` | `AGENT_CGROUP_MEMORY` | `--cgroup-memory` | Report the memory limit and usage including cache from the mounted Linux cgroup v2/v1 root. Disabled by default. An unlimited or unreadable cgroup falls back to system totals and usage together. | Unreleased |
 | `disk_total` | `AGENT_DISK_TOTAL` | `--disk-total` | Report a fixed disk total (e.g. `1G`, `512M`; K/M/G/T are 1024-based) and compute used space by scanning files; for btrfs quotas or container storage where `statfs` reports the whole pool | Unreleased |
 | `month_rotate` | `AGENT_MONTH_ROTATE` | `--month-rotate` | Day of month to reset traffic statistics, `0` disables | `0.1.0` |
+| `rolling_days` | `AGENT_ROLLING_DAYS` | `--rolling-days` | Traffic over the last N × 24 hours (1–31, default 0 disables). Mutually exclusive with month_rotate. Use Agent mode on the server and a writable working directory for net_static.json. Only available history counts. Saved samples expire in batches (10 minutes by default). | - |
 | `auto_discovery_key` | `AGENT_AUTO_DISCOVERY_KEY` | `--auto-discovery` | Auto-discovery key | `1.0.40` |
 | `custom_dns` | `AGENT_CUSTOM_DNS` | `--custom-dns` | Custom DNS server | `1.0.80` |
 | `enable_gpu` | `AGENT_ENABLE_GPU` | `--gpu` | Enable detailed GPU monitoring | `1.0.80` |

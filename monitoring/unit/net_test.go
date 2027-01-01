@@ -544,3 +544,22 @@ func TestCountProcNetFileEdgeCases(t *testing.T) {
 		t.Fatalf("large = (%d, %v), want (%d, nil)", n, err, totalRows)
 	}
 }
+
+func TestTrafficWindowStart(t *testing.T) {
+	now := time.Date(2026, time.March, 17, 12, 34, 56, 0, time.UTC)
+	for _, days := range []int{1, 30, 31} {
+		start := trafficWindowStart(now, 0, days)
+		want := uint64(now.Unix()) - uint64(days)*86400 + 1
+		if start != want {
+			t.Errorf("%d days: got first included second %d, want %d", days, start, want)
+		}
+		if next := trafficWindowStart(now.Add(time.Second), 0, days); next != start+1 {
+			t.Errorf("%d days: window failed to advance by one second", days)
+		}
+	}
+
+	reset := time.Date(2026, time.March, 5, 0, 0, 0, 0, time.UTC)
+	if got := trafficWindowStart(now, 5, 0); got != uint64(reset.Unix()) {
+		t.Errorf("monthly reset: got %d, want %d", got, reset.Unix())
+	}
+}
