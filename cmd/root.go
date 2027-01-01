@@ -52,6 +52,12 @@ var RootCmd = &cobra.Command{
 		if flags.PreferIPVersion != "" && flags.PreferIPVersion != "4" && flags.PreferIPVersion != "6" {
 			return fmt.Errorf("invalid --prefer-ip-version value %q: expected 4 or 6", flags.PreferIPVersion)
 		}
+		if flags.RollingDays < 0 || flags.RollingDays > int(netstatic.DefaultDataPreserveDay) {
+			return fmt.Errorf("--rolling-days must be between 0 and %d", int(netstatic.DefaultDataPreserveDay))
+		}
+		if flags.RollingDays != 0 && flags.MonthRotate != 0 {
+			return fmt.Errorf("--rolling-days and --month-rotate cannot both be enabled")
+		}
 		// 捕获中止信号，优雅退出
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -65,7 +71,7 @@ var RootCmd = &cobra.Command{
 			shutdown.shutdown(0)
 		}()
 
-		if flags.MonthRotate != 0 {
+		if flags.MonthRotate != 0 || flags.RollingDays != 0 {
 			err := netstatic.StartOrContinue()
 			if err != nil {
 				log.Println("Failed to start netstatic monitoring:", err)
@@ -74,9 +80,11 @@ var RootCmd = &cobra.Command{
 			if err != nil {
 				log.Println("Failed to get interface list for netstatic:", err)
 			}
-			err = netstatic.SetNewConfig(netstatic.NetStaticConfig{
-				Nics: nics,
-			})
+			cfg := netstatic.NetStaticConfig{Nics: nics}
+			if flags.RollingDays > 0 {
+				cfg.DataPreserveDay = netstatic.DefaultDataPreserveDay
+			}
+			err = netstatic.SetNewConfig(cfg)
 			if err != nil {
 				log.Println("Failed to set netstatic config:", err)
 			}
@@ -179,6 +187,7 @@ func init() {
 	RootCmd.PersistentFlags().StringVar(&flags.ZfsPools, "zfs-pools", "", "Comma- or semicolon-separated list of ZFS pools to monitor via zpool list (use '*' for all pools)")
 	RootCmd.PersistentFlags().StringVar(&flags.DiskTotal, "disk-total", "", "Report this fixed disk total (e.g. 1G, 512M; K/M/G/T are 1024-based) and compute used space by scanning files instead of statfs. For btrfs quotas / container storage where statfs reports the whole pool")
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableBtrfsQuota, "disable-btrfs-quota", false, "Disable automatic detection of btrfs qgroup quotas (use plain statfs for disk total/used)")
+	RootCmd.PersistentFlags().IntVar(&flags.RollingDays, "rolling-days", 0, "Report traffic over the last N x 24 hours (1-31, 0 to disable, incompatible with --month-rotate)")
 	RootCmd.PersistentFlags().IntVar(&flags.MonthRotate, "month-rotate", 0, "Month reset for network statistics (0 to disable)")
 	RootCmd.PersistentFlags().BoolVar(&flags.MemoryIncludeCache, "memory-include-cache", false, "Include cache/buffer in memory usage")
 	RootCmd.PersistentFlags().BoolVar(&flags.CgroupCPU, "cgroup-cpu", false, "Report container-wide Linux cgroup CPU usage relative to the available CPU quota")

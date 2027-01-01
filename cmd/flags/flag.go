@@ -19,6 +19,7 @@ type Config struct {
 	DiskTotal           string  `json:"disk_total" env:"AGENT_DISK_TOTAL"`                         // 固定上报的磁盘总量（如 1G、512M），并改为扫描文件占用计算已用量；用于 btrfs 配额、容器存储等 statfs 不准的环境
 	DisableBtrfsQuota   bool    `json:"disable_btrfs_quota" env:"AGENT_DISABLE_BTRFS_QUOTA"`       // 禁用 btrfs qgroup 配额自动检测，磁盘总量/已用量回到 statfs
 	MonthRotate         int     `json:"month_rotate" env:"AGENT_MONTH_ROTATE"`                     // 流量统计的月份重置日期（0表示禁用）
+	RollingDays         int     `json:"rolling_days" env:"AGENT_ROLLING_DAYS"`                     // 最近 N × 24 小时的流量（0 表示禁用）
 	MemoryIncludeCache  bool    `json:"memory_include_cache" env:"AGENT_MEMORY_INCLUDE_CACHE"`     // 包括缓存/缓冲区的内存使用情况
 	CgroupCPU           bool    `json:"cgroup_cpu" env:"AGENT_CGROUP_CPU"`                       // 使用容器 cgroup 的 CPU 使用率
 	CgroupMemory        bool    `json:"cgroup_memory" env:"AGENT_CGROUP_MEMORY"`                 // 按容器 cgroup 统计内存限额和用量

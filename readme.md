@@ -61,6 +61,7 @@ export AGENT_TOKEN="your-token"
 | `cgroup_memory` | `AGENT_CGROUP_MEMORY` | `--cgroup-memory` | 从 Linux 容器挂载的 cgroup v2/v1 根目录读取内存限额和用量（含缓存）。默认关闭。没有有限配额或读取失败时，两项都回退到系统统计 | 未发布 |
 | `disk_total` | `AGENT_DISK_TOTAL` | `--disk-total` | 固定上报的磁盘总量（如 `1G`、`512M`，K/M/G/T 为 1024 进制），并通过扫描文件占用计算已用量。用于 btrfs 配额、部分 LXC/容器存储等 `statfs` 返回整个存储池的环境；未设置时行为不变 | 待定 |
 | `month_rotate` | `AGENT_MONTH_ROTATE` | `--month-rotate` | 流量统计每月重置日期，`0` 为禁用 | `0.1.0` |
+| `rolling_days` | `AGENT_ROLLING_DAYS` | `--rolling-days` | 最近 N × 24 小时的流量，范围 1–31，默认 0（禁用）。与 month_rotate 互斥。面板流量模式选 Agent。请确保工作目录可写，以便保存 net_static.json。首次启用仅统计已有数据，历史流量按默认 10 分钟的保存间隔逐批移出窗口。 | - |
 | `auto_discovery_key` | `AGENT_AUTO_DISCOVERY_KEY` | `--auto-discovery` | 自动发现密钥 | `1.0.40` |
 | `custom_dns` | `AGENT_CUSTOM_DNS` | `--custom-dns` | 自定义 DNS 服务器 | `1.0.80` |
 | `enable_gpu` | `AGENT_ENABLE_GPU` | `--gpu` | 启用详细 GPU 监控 | `1.0.80` |

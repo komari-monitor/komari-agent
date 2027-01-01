@@ -245,12 +245,11 @@ func NetworkSpeed() (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
 	includeNics := parseNics(flags.IncludeNics)
 	excludeNics := parseNics(flags.ExcludeNics)
 
-	// 如果设置了月重置（非0），统计totalUp、totalDown
-	if flags.MonthRotate != 0 {
+	if flags.MonthRotate != 0 || flags.RollingDays != 0 {
 		netstatic.StartOrContinue() // 确保netstatic在运行
-		now := uint64(time.Now().Unix())
-		resetDay := uint64(utils.GetLastResetDate(flags.MonthRotate, time.Now()).Unix())
-		nicStatics, err := netstatic.GetTotalTrafficBetween(resetDay, now)
+		now := time.Now()
+		start := trafficWindowStart(now, flags.MonthRotate, flags.RollingDays)
+		nicStatics, err := netstatic.GetTotalTrafficBetween(start, uint64(now.Unix()))
 		if err != nil {
 			// 如果netstatic失败，回退到原来的方法，并返回额外的错误信息
 			fallbackUp, fallbackDown, fallbackUpSpeed, fallbackDownSpeed, fallbackErr := getNetworkSpeedFallback(includeNics, excludeNics)
@@ -276,8 +275,16 @@ func NetworkSpeed() (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
 		return totalUp, totalDown, upSpeed, downSpeed, nil
 	}
 
-	// 如果没有设置月重置，使用原来的方法
 	return getNetworkSpeedFallback(includeNics, excludeNics)
+}
+
+func trafficWindowStart(now time.Time, monthRotate, rollingDays int) uint64 {
+	if rollingDays > 0 {
+		// GetTotalTrafficBetween includes both endpoints. Expire samples
+		// exactly N days old, even across daylight saving transitions.
+		return uint64(now.Add(-time.Duration(rollingDays)*24*time.Hour).Unix() + 1)
+	}
+	return uint64(utils.GetLastResetDate(monthRotate, now).Unix())
 }
 
 func getNetworkSpeedFallback(includeNics, excludeNics map[string]struct{}) (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
